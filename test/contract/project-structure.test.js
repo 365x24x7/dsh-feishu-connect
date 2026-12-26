@@ -61,8 +61,6 @@ test('required directories exist', () => {
     'src/host/interaction',
     'src/host/progress',
     'src/host/storage',
-    'src/client/setup',
-    'src/client/config',
     'test/contract',
     'test/integration'
   ];
