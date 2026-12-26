@@ -300,9 +300,11 @@ if (!(Test-PrivateAcl (Get-Acl -LiteralPath $p))) { exit 3 }
 `;
   const result = run('powershell.exe',
     ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
-    { stdio: 'ignore', windowsHide: true, timeout: 15000 });
+    { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, timeout: 15000 });
   if (result.error || result.status !== 0) {
-    throw new Error('cc-connect: could not establish a user-only directory ACL for the credential file');
+    const stderr = String(result.stderr ?? '').trim().split(/\r?\n/).filter(Boolean).slice(-2).join(' | ').slice(0, 400);
+    const detail = result.error?.message ?? (result.status === null ? 'timed out' : `exit ${result.status}`);
+    throw new Error(`cc-connect: could not establish a user-only directory ACL for the credential file (${detail}${stderr ? `: ${stderr}` : ''})`);
   }
 }
 
