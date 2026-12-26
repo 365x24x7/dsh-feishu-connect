@@ -300,7 +300,18 @@ if (!(Test-PrivateAcl (Get-Acl -LiteralPath $p))) { exit 3 }
 `;
   const result = run('powershell.exe',
     ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
-    { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, timeout: 15000 });
+    {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      windowsHide: true,
+      timeout: 15000,
+      env: {
+        ...process.env,
+        // The Windows PowerShell 5.1 executable may be launched from a PowerShell 7
+        // parent (GitHub Actions does this) whose PSModulePath cannot load its
+        // Microsoft.PowerShell.Security module. Point this child at its own modules.
+        PSModulePath: join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'Modules'),
+      },
+    });
   if (result.error || result.status !== 0) {
     const stderr = String(result.stderr ?? '').trim().split(/\r?\n/).filter(Boolean).slice(-2).join(' | ').slice(0, 400);
     const detail = result.error?.message ?? (result.status === null ? 'timed out' : `exit ${result.status}`);
