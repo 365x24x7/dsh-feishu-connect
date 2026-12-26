@@ -286,6 +286,10 @@ function Test-PrivateAcl($actual) {
 }
 $acl = Get-Acl -LiteralPath $p
 if (Test-PrivateAcl $acl) { exit 0 }
+$owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
+if ($owner.Value -ne $sid.Value) {
+  $acl.SetOwner($sid)
+}
 $acl.SetAccessRuleProtection($true, $false)
 foreach ($existing in @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))) {
   try { $acl.RemoveAccessRuleSpecific($existing) } catch { }
