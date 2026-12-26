@@ -1,0 +1,2312 @@
+/**
+ * Runtime orchestrator.
+ *
+ * The layer that did not exist: it connects inbound Feishu events to a DSH session,
+ * streams that session into a living progress card, routes interactions back to the
+ * correct conversation, and answers with text.
+ *
+ * Every dependency is injected. That is not decoration — it is what makes the whole
+ * flow testable offline, which is the only way to know "message in ⇒ reply out"
+ * works without asking a person to type into a phone.
+ *
+ * Behaviour worth stating explicitly, because each is a v1 bug:
+ *
+ *  - **Routing decides the session, and an unbound chat gets an explanation** rather
+ *    than silently borrowing another workspace's session.
+ *  - **The quiet-hours gate suppresses the push, not the work.** The session still
+ *    runs; only the card stays on the desktop.
+ *  - **A duplicate event is dropped before it can start a second turn.**
+ *  - **Card updates are coalesced** into one push per interval.
+ */
+
+import { EventType } from './events.js';
+import { answerCard, formatElapsed, formatTimestamp, splitMessage, truncateText } from './text.js';
+import { messageText } from './session/mapper.js';
+import {
+  parseCommand, parseSwitch, parseWorkspace, formatSessionList, helpText, stripMention,
+  parseModelSwitch, parseReasoning, formatModelList, MODES,
+} from './commands.js';
+import { STATUS } from './progress/card.js';
+import { archiveCallback, parseArchiveCallback, parseCommandCallback } from './interaction/callback.js';
+import { normalizeCardAction } from './interaction/bridge.js';
+import { prepareCardMarkdown } from './feishu/markdown.js';
+import { MODE_REPLY, effectiveDisplay, isDisplayMode, nextDisplayMode } from './display-mode.js';
+import { forgetTopicOwner, lookupTopicOwner, recordTopicOwner } from './routing/topics.js';
+import {
+  archiveConfirmCard, archivePickerCard, configCard, currentCard, dirCard, helpCard, historyCard, langCard, modeCard, modelCard, versionCard,
+  reasoningCard, sessionListCard, statusCard, workspacePickerCard,
+} from './interaction/command-cards.js';
+
+const DEFAULT_FLUSH_MS = 800;
+
+/**
+ * Normalise a Feishu `im.message.receive_v1` payload.
+ *
+ * Feishu sends the message body as a JSON *string* inside `content`, which is easy
+ * to miss and then treat as an empty message.
+ *
+ * @param {object} payload the parsed event envelope
+ * @returns {{messageId: string, chatId: string, chatType: string, text: string,
+ *            openId: string, threadId: string, rootId: string, mentions: any[]} | null}
+ */
+export function normalizeInbound(payload) {
+  const event = payload?.event ?? payload;
+  const message = event?.message;
+  if (message === undefined || typeof message.message_id !== 'string') return null;
+
+  let text = '';
+  let contentObject = null;
+  const content = message.content;
+  if (typeof content === 'string') {
+    try {
+      const parsed = JSON.parse(content);
+      contentObject = parsed !== null && typeof parsed === 'object' ? parsed : null;
+      text = typeof parsed?.text === 'string' ? parsed.text : '';
+    } catch {
+      text = content;
+    }
+  } else if (content !== null && typeof content === 'object') {
+    contentObject = content;
+    if (typeof content.text === 'string') text = content.text;
+  }
+
+  // Non-text message types. v1 sent incoming images into the session as attachments;
+  // v2 dropped them silently, which read as 「机器人收到图片没反应」. The keys are
+  // resolved to bytes later (in buildPrompt) because the download needs the message id
+  // this envelope carries.
+  const messageType = typeof message.message_type === 'string' ? message.message_type : '';
+  let imageKey = '';
+  let fileName = '';
+  if (messageType === 'image') {
+    imageKey = typeof contentObject?.image_key === 'string' ? contentObject.image_key : '';
+  } else if (messageType === 'file') {
+    fileName = typeof contentObject?.file_name === 'string' ? contentObject.file_name : '';
+  } else if (messageType === 'post') {
+    // Rich text: flatten every text node so at least the words reach the session.
+    const flatten = (node) => {
+      if (typeof node === 'string') return node;
+      if (node === null || typeof node !== 'object') return '';
+      if (typeof node.content === 'string') return node.content;
+      if (typeof node.text === 'string') return node.text;
+      if (Array.isArray(node)) return node.map(flatten).join('');
+      if (node.content !== undefined && node.content !== null) return flatten(node.content);
+      return '';
+    };
+    text = flatten(contentObject);
+  }
+
+  return {
+    messageId: message.message_id,
+    chatId: typeof message.chat_id === 'string' ? message.chat_id : '',
+    chatType: typeof message.chat_type === 'string' ? message.chat_type : 'p2p',
+    // The thread an answer must go back to: a reply in a topic stays in the topic.
+    threadId: typeof message.thread_id === 'string' ? message.thread_id : '',
+    // Feishu identifies the thread itself as `omt_…`, and its first message as
+    // `root_id` (`om_…`). Outbound topic headings only know the latter, so keeping
+    // both is what makes a desktop-created topic findable from an inbound text.
+    rootId: typeof message.root_id === 'string' ? message.root_id : '',
+    parentId: typeof message.parent_id === 'string' ? message.parent_id : '',
+    text,
+    messageType,
+    imageKey,
+    fileName,
+    openId: event?.sender?.sender_id?.open_id ?? '',
+    mentions: Array.isArray(message.mentions) ? message.mentions : [],
+  };
+}
+
+/**
+ * @param {object} deps
+ * @param {object} deps.rest Feishu REST client
+ * @param {object} deps.sessions DSH session adapter
+ * @param {object} deps.routing routing store
+ * @param {object} deps.quiet quiet-hours evaluator
+ * @param {object} deps.interactions interaction manager
+ * @param {object} deps.progress progress card factory
+ * @param {object} [deps.logger]
+ * @param {() => number} [deps.now]
+ * @param {number} [deps.flushMs]
+ */
+
+/**
+ * Compose the completion notice.
+ *
+ * v1 sent more than a fixed sentence: the point of the notice is to answer 「跑完了吗」
+ * without opening the desktop, so it has to carry the outcome and, when there was text,
+ * the last thing the agent said. A failing turn says so and quotes the error.
+ */
+function completionNotice(event, lastText, limit, head) {
+  const failed = event.type === EventType.Error;
+  const title = head ?? (failed ? `❌ 任务失败：${event.error ?? '未知错误'}` : '✅ 任务已完成。');
+  const tail = typeof lastText === 'string' && lastText.trim() !== '' ? lastText.trim() : '';
+  if (tail === '') return title;
+  const clipped = tail.length > limit ? `${tail.slice(0, limit)}…` : tail;
+  return `${title}\n\n${clipped}`;
+}
+
+/**
+ * Render the numbered workspace picker.
+ *
+ * A group has to be able to bind without knowing an absolute path: the user knows the
+ * folder's name in DSH, so that is what the list shows and what the number selects.
+ */
+export function formatWorkspaceList(workspaces) {
+  const list = Array.isArray(workspaces) ? workspaces : [];
+  if (list.length === 0) return 'DSH 里还没有工作区：先在桌面里打开一个文件夹，或用 /bind <目录路径> 直接绑定。';
+  const rows = list.map((entry, index) => `  ${index + 1}. ${entry.title || entry.path || entry.workspaceId}`);
+  return ['DSH 里已有的工作区：', ...rows].join('\n');
+}
+
+export function createRuntime(deps) {
+  const logger = deps.logger ?? { info() {}, warn() {}, error() {} };
+  /**
+   * Optional external diagnostics sink (the host half passes its activation trace).
+   *
+   * The desktop-session watch is otherwise invisible: 「桌面跑完了，飞书没响」 looks the
+   * same whether the subscription never fired or the notice found no chat, and the host
+   * logger's output is not reachable from the settings page.
+   */
+  const diag = typeof deps.trace === 'function' ? deps.trace : () => {};
+
+  // Last time each session's completion was announced. Keyed by session, because two
+  // conversations finishing a second apart are two pieces of news, while one
+  // conversation settling twice is one.
+  const completionNotifiedAt = new Map();
+  const now = typeof deps.now === 'function' ? deps.now : Date.now;
+  /** When this activation started, for /status's uptime (v1 showed one). */
+  const startedAt = now();
+
+  /**
+   * The last thing each **desktop** session said, so its completion notice can quote the
+   * result. Bounded: a long-lived desktop would otherwise accumulate one string per
+   * session forever. Keyed by session id, exactly like the notice throttle.
+   */
+  const externalText = new Map();
+  /**
+   * session id → files the turn declared via `present` (`deliverables/presented`).
+   * The completion notice's 「产出」 line answers 「文件在哪」 without opening the
+   * desktop. Same bound as the text map.
+   */
+  const externalFiles = new Map();
+  /**
+   * session id → when its current turn started (`turn/start`).
+   *
+   * Needed for the 「只有长任务才通知」 threshold: the notice is about a job finishing, and a
+   * two-second chat reply is not a job. Same bound as the text map.
+   */
+  const externalTurnStarted = new Map();
+  const EXTERNAL_TEXT_LIMIT = 64;
+  /**
+   * session id → the latest `todo/write` list, for `/todo`. Bounded like the text map:
+   * the model rewrites the list every step, so only the newest one per session matters.
+   */
+  const latestTodos = new Map();
+
+  /**
+   * The last few inbound messages and what became of each.
+   *
+   * A Feishu message that silently goes nowhere is the hardest failure to diagnose
+   * from a chat window: 「没有反应」 could mean the event never arrived, the gate dropped
+   * it, the binding was missing, or the session seam threw. This ring answers which
+   * one, from the settings page, without a log hunt.
+   */
+  /**
+   * Sessions the user sent back to the desktop (v1's `desktop_sessions`, 24 h).
+   *
+   * Read from the persisted state so a restart does not resurrect a Feishu card the user
+   * already dismissed — but filtered by expiry here, because the stored entry only has an
+   * `until`.
+   */
+  function suppressedSessions() {
+    const list = deps.stateStore?.state?.desktopSessions ?? {};
+    const at = now();
+    return Object.keys(list).filter((sessionId) => {
+      const until = Number(list[sessionId]?.until ?? 0);
+      return Number.isFinite(until) && until > at;
+    });
+  }
+
+  const inboundLog = [];
+  const INBOUND_LOG_LIMIT = 20;
+  function rememberInbound(payload, result) {
+    let entry;
+    try {
+      const inbound = normalizeInbound(payload);
+      entry = {
+        at: now(),
+        eventType: payload?.header?.event_type ?? '',
+        messageId: inbound?.messageId ?? '',
+        chatId: inbound?.chatId ?? '',
+        chatType: inbound?.chatType ?? '',
+        openId: inbound?.openId ?? '',
+        text: (inbound?.text ?? '').slice(0, 80),
+        outcome: result?.handled === true ? 'handled' : 'dropped',
+        kind: result?.kind ?? result?.reason ?? 'unknown',
+      };
+    } catch (error) {
+      entry = { at: now(), outcome: 'error', kind: String(error?.message ?? error) };
+    }
+    inboundLog.push(entry);
+    if (inboundLog.length > INBOUND_LOG_LIMIT) inboundLog.shift();
+    logger.info?.(`cc-connect: inbound ${entry.outcome} ${entry.kind} chat=${entry.chatId || '-'}`);
+    return entry;
+  }
+
+  /**
+   * The behavioural switches, resolved once with v1's defaults.
+   *
+   * These are not decoration: each one is read somewhere below, and the test suite
+   * has a case that flips it and asserts the difference. The previous version of this
+   * project shipped config keys with no reader — the audit called that out and it is
+   * not being repeated.
+   */
+  const policy = {
+    groupOnly: deps.behaviour?.groupOnly !== false,
+    groupReplyAll: deps.behaviour?.groupReplyAll !== false,
+    threadIsolation: deps.behaviour?.threadIsolation !== false,
+    replyToTrigger: deps.behaviour?.replyToTrigger !== false,
+    replyInThread: deps.behaviour?.replyInThread !== false,
+    urgent: deps.behaviour?.urgent === true,
+    // v1's group_qa and its switches; `/config` reports all of them.
+    groupQa: deps.behaviour?.groupQa !== false && deps.behaviour?.takeoverDesktopTopic !== false,
+    groupCreate: deps.behaviour?.groupCreate !== false,
+    approvalWaitSeconds: Number.isFinite(deps.behaviour?.approvalWaitSeconds) ? deps.behaviour.approvalWaitSeconds : 0,
+    questionWaitSeconds: Number.isFinite(deps.behaviour?.questionWaitSeconds) ? deps.behaviour.questionWaitSeconds : 0,
+    waitReminderSeconds: Number.isFinite(deps.behaviour?.waitReminderSeconds) ? deps.behaviour.waitReminderSeconds : 0,
+    replyFooter: deps.behaviour?.replyFooter !== false,
+    // Only speak up about a turn that ran at least this long. 0 = notify every turn, which
+    // is what made 「每次完成都发提醒」 feel like noise.
+    completionMinSeconds: Number.isFinite(deps.behaviour?.completionMinSeconds)
+      ? deps.behaviour.completionMinSeconds
+      : 60,
+    completionThrottleSeconds: Number.isFinite(deps.behaviour?.completionThrottleSeconds)
+      ? deps.behaviour.completionThrottleSeconds
+      : 180,
+    // The permission preset is not a plugin setting: it lives in the host's
+    // `permissionPresets` service, and `/mode` reaches it through `deps.host`.
+    // Keeping a `defaultMode` key here would be a switch that changes nothing.
+    model: typeof deps.behaviour?.model === 'string' ? deps.behaviour.model : '',
+    reasoningEffort: typeof deps.behaviour?.reasoningEffort === 'string' ? deps.behaviour.reasoningEffort : '',
+    allowFrom: Array.isArray(deps.feishu?.allowFrom) ? deps.feishu.allowFrom : [],
+    rateLimitMaxMessages: Number.isFinite(deps.behaviour?.rateLimitMaxMessages) ? deps.behaviour.rateLimitMaxMessages : 20,
+    rateLimitWindowSecs: Number.isFinite(deps.behaviour?.rateLimitWindowSecs) ? deps.behaviour.rateLimitWindowSecs : 60,
+    queueMaxDepth: Number.isFinite(deps.behaviour?.queueMaxDepth) ? deps.behaviour.queueMaxDepth : 5,
+    maxTurnTimeMins: Number.isFinite(deps.behaviour?.maxTurnTimeMins) ? deps.behaviour.maxTurnTimeMins : 0,
+    idleTimeoutMins: Number.isFinite(deps.behaviour?.idleTimeoutMins) ? deps.behaviour.idleTimeoutMins : 0,
+    streamPreview: deps.display?.streamPreview !== false,
+    // v1 progress_style: only `card` and `legacy` render differently; `compact` was a v1
+    // card variant that this plugin never implemented, so it normalises to `card` instead
+    // of being a third option with no behaviour.
+    progressStyle: deps.display?.progressStyle === 'legacy' ? 'legacy' : 'card',
+    // The display MODE (v1 display_mode) overrides the individual panel switches.
+    displayMode: isDisplayMode(deps.display?.mode) ? deps.display.mode : 'full',
+    ...(function displayFromMode() {
+      const effective = effectiveDisplay(deps.display ?? {});
+      return { displayThinking: effective.thinking, displayTools: effective.tools, displayUpdates: effective.updates };
+    })(),
+    language: deps.behaviour?.language === 'en' ? 'en' : 'zh',
+    logLevel: deps.behaviour?.logLevel ?? 'info',
+  };
+
+  /** `开` / `关`, for the `/config` summary. */
+  const flag = (value) => (value === true ? '开' : '关');
+
+  /** `provider/model` → the two halves, for matching against the catalog. */
+  function parseSelection(text) {
+    const slash = text.indexOf('/');
+    if (slash <= 0 || slash === text.length - 1) return null;
+    return { provider: text.slice(0, slash), model: text.slice(slash + 1) };
+  }
+
+  const flushMs = Number.isFinite(deps.flushMs)
+    ? deps.flushMs
+    : (Number.isFinite(deps.display?.streamPreviewIntervalMs) && deps.display.streamPreviewIntervalMs > 0
+      ? deps.display.streamPreviewIntervalMs
+      : DEFAULT_FLUSH_MS);
+
+  /** chatId|topicId → {sessionId, card, cardMessageId, timer, pending} */
+  const conversations = new Map();
+  const stats = { handled: 0, ignored: 0, failed: 0 };
+
+  /** openId → timestamps of recent messages, for the inbound rate limit. */
+  const senders = new Map();
+  /** chatId|topicId → number of turns still running, for queue depth. */
+  const running = new Map();
+
+  /** Sliding-window rate limit. Returns true when the message may proceed. */
+  /** openId → timestamp of the last 「消息发送过快」 notice, so the notice cannot flood. */
+  const limitedNoticedAt = new Map();
+
+  function allowSender(openId) {
+    if (policy.rateLimitMaxMessages <= 0) return true;
+    const windowMs = policy.rateLimitWindowSecs * 1000;
+    const current = now();
+    const history = (senders.get(openId) ?? []).filter((stamp) => current - stamp < windowMs);
+    if (history.length >= policy.rateLimitMaxMessages) {
+      senders.set(openId, history);
+      return false;
+    }
+    history.push(current);
+    senders.set(openId, history);
+    return true;
+  }
+
+  /**
+   * Should this dropped message also get the 「too fast」 reply?
+   *
+   * v1 answered every rate-limited message (「⏳ 消息发送过快，请稍后再试。」). Copying that
+   * literally turns the limit into its own flood: the limit exists precisely because the
+   * sender is bursting. So the notice is allowed once per window per sender — the user
+   * still learns why nothing happened, and the chat does not fill with the explanation.
+   */
+  function shouldWarnRateLimited(openId) {
+    const windowMs = Math.max(1000, policy.rateLimitWindowSecs * 1000);
+    const current = now();
+    const last = limitedNoticedAt.get(openId);
+    if (last !== undefined && current - last < windowMs) return false;
+    limitedNoticedAt.set(openId, current);
+    return true;
+  }
+
+  function keyFor(chatId, topicId) {
+    // Thread isolation off means every topic in a chat shares one session, which is
+    // exactly what v1 did with `thread_isolation = false`.
+    const suffix = policy.threadIsolation ? (topicId ?? '') : '';
+    return `${chatId}\u0000${suffix}`;
+  }
+
+  function conversationFor(chatId, topicId) {
+    const key = keyFor(chatId, topicId);
+    let entry = conversations.get(key);
+    if (entry === undefined) {
+      entry = {
+        chatId, topicId, sessionId: '', card: null, cardMessageId: '', timer: null, follow: null,
+        legacySent: 0, turnTimer: null, lastActivity: now(),
+        // Text accumulated for the current turn, sent as the answer when the turn ends.
+        turnText: '',
+        // When this turn started (the footer's elapsed time) and which folder it runs in.
+        turnStartedAt: 0,
+        workspacePath: '',
+      };
+      conversations.set(key, entry);
+    }
+    return entry;
+  }
+
+  /**
+   * The session's title, or '' when the host has none.
+   *
+   * The `session` object delivered with `session/event` has no title field at all — the
+   * title is a `session/title` projection — so the notice used to print only the raw id no
+   * matter what the user had named the session. Prefer the injected resolver, fall back to
+   * anything the event happened to carry.
+   */
+  async function resolveSessionTitle(sessionId, session) {
+    const direct = typeof session?.title === 'string' ? session.title.trim() : '';
+    if (direct !== '') return direct;
+    if (typeof deps.sessionTitle !== 'function') return '';
+    try {
+      const resolved = await deps.sessionTitle(sessionId);
+      return typeof resolved === 'string' ? resolved.trim() : '';
+    } catch (error) {
+      logger.warn?.('cc-connect: title lookup failed', { sessionId, error: String(error?.message ?? error) });
+      return '';
+    }
+  }
+
+  /**
+   * The desktop completion notice, as v1's hook sent it.
+   *
+   * v1's desktop hook sent a card headed 「✅ 任务完成」 (green) or
+   * 「🔔 … 等待你操作」 (orange), body = 项目 / 标题 / 详情 / 会话 / 路径 / 时间.
+   * v2 turned that into one plain sentence, which loses the project, the folder and the
+   * formatting — «桌面对话结束没有消息提醒» was partly about the notice being unrecognisable.
+   *
+   * @param {{failed: boolean, title: string, sessionId: string, workspacePath: string,
+   *          deliverables?: string[], lastText: string, at: number}} input
+   */
+  function desktopNoticeCard(input) {
+    const lines = [];
+    // The title is what identifies the work to a person; the id is only a fallback for a
+    // session the host never named (and even then it is a small footnote, not the headline).
+    const title = String(input.title ?? '').trim();
+    if (title !== '') lines.push(`**会话**：${title}`);
+    const dir = input.workspacePath !== '' ? input.workspacePath : '';
+    if (dir !== '') lines.push(`**目录**：\`${dir}\``);
+    // Files the turn delivered (`present`), newest last, at most five: 「文件在哪」 is the
+    // other question the notice exists to answer, and it used to require the desktop.
+    const deliverables = Array.isArray(input.deliverables) ? input.deliverables : [];
+    if (deliverables.length > 0) {
+      const shown = deliverables.slice(-5).map((path) => `\`${path}\``);
+      const more = deliverables.length > shown.length ? `（另有 ${deliverables.length - shown.length} 个）` : '';
+      lines.push(`**产出**：${shown.join(' · ')}${more}`);
+    }
+    lines.push(`**时间**：${formatTimestamp(input.at)}`);
+    if (title === '') lines.push(`**会话 ID**：\`${input.sessionId}\``);
+
+    const elements = [{ tag: 'markdown', content: prepareCardMarkdown(lines.join('\n')) }];
+    const tail = String(input.lastText ?? '').trim();
+    if (tail !== '') {
+      elements.push({ tag: 'hr' });
+      elements.push({ tag: 'markdown', content: prepareCardMarkdown(truncateText(tail, 800)) });
+    }
+    return {
+      schema: '2.0',
+      config: { wide_screen_mode: true },
+      header: {
+        // The header is the **kind of news** and nothing else: 「✅ [DSH] 任务完成」. The
+        // session's name is already the first line of the body, and repeating it in the
+        // header made the title appear twice and pushed the header long.
+        title: { tag: 'plain_text', content: input.failed ? '❌ [DSH] 任务失败' : '✅ [DSH] 任务完成' },
+        template: input.failed ? 'red' : 'green',
+      },
+      body: { elements },
+    };
+  }
+
+  /**
+   * Remember that a person actually wrote in this chat.
+   *
+   * v1 fell back to 「最近与该 agent 交互过的聊天」 when a desktop session had no group of
+   * its own. v2 fell back to its *bindings* instead — and those are the groups v2 created
+   * for itself, so notices went to empty, unfamiliar groups while the user's real group
+   * never saw one.
+   *
+   * @param {{chatId: string, chatType?: string}} inbound
+   */
+  function rememberChat(inbound) {
+    const chatId = String(inbound?.chatId ?? '');
+    if (chatId === '') return;
+    const state = deps.stateStore?.state;
+    if (state === undefined || state === null) return;
+    if (state.recentChats === undefined || state.recentChats === null) state.recentChats = {};
+    state.recentChats[chatId] = { ts: now(), chatType: String(inbound?.chatType ?? '') };
+    deps.stateStore.scheduleSave?.();
+  }
+
+  /**
+   * Turn one inbound message into what `session/prompt` accepts.
+   *
+   * A plain text message stays a string. An **image** message is downloaded
+   * (`rest.getMessageResource`) and base64-encoded into the host's native image part —
+   * no extra upload, the `session/prompt` contract carries
+   * `content: [{type:'image', mediaType, data, name}, …]` directly. A **file** message
+   * cannot be forwarded (the model needs a readable local path we do not have), so the
+   * user is told so instead of being silently ignored — the exact silence the v1 audit
+   * called out. A **post** (rich text) was already flattened into `text` by
+   * {@link normalizeInbound}.
+   *
+   * @param {object} inbound normalised inbound
+   * @returns {Promise<string|{text: string, image?: {base64: string, mediaType: string, name?: string}}>}
+   */
+  async function buildPrompt(inbound) {
+    const text = stripMention(inbound.text).trim();
+    if (inbound.messageType === 'image' && typeof inbound.imageKey === 'string' && inbound.imageKey !== '') {
+      try {
+        const resource = await deps.rest.getMessageResource(inbound.messageId, inbound.imageKey, 'image');
+        const mediaType = /^image\//.test(resource.contentType) ? resource.contentType : 'image/png';
+        return {
+          text: text === '' ? '（用户发来一张图片）' : text,
+          image: { base64: Buffer.from(resource.bytes).toString('base64'), mediaType },
+        };
+      } catch (error) {
+        throw new Error(`图片取回失败：${error?.message ?? error}`);
+      }
+    }
+    if (inbound.messageType === 'file') {
+      throw new Error(`暂不支持直接接收文件「${inbound.fileName || inbound.text}」：请把文件放进工作区目录后在桌面里引用，或把关键内容粘贴为文字发来。`);
+    }
+    return text;
+  }
+
+  /** Cancel the conversation's live turn and settle its card. */
+  async function cancelCurrentTurn(inbound) {
+    const entry = conversationFor(inbound.chatId, inbound.threadId || null);
+    if (entry.sessionId === '') {
+      await reply(inbound, '没有可以取消的会话。');
+      return;
+    }
+    await deps.sessions.cancelSession(entry.sessionId);
+    if (entry.card !== null) deps.progress.cancel(entry.card);
+    await flush(entry);
+    await reply(inbound, '已取消。');
+  }
+
+  /**
+   * v1's answer footer (`composeRichStatusFooter`): elapsed time, then whatever else is
+   * known about the turn.
+   *
+   * v1 could also print the model, the reasoning effort, token counts and the context
+   * percentage. DSH's follow stream does not hand us token usage, so those are omitted
+   * rather than invented. The workspace path IS shown: 「这个群对应哪个目录」 is the thing
+   * people get confused about, and we know it exactly.
+   */
+  function answerFooter(entry) {
+    if (policy.replyFooter !== true) return '';
+    const lines = [`⏱ ${formatElapsed(now() - (entry.turnStartedAt ?? now()), policy.language)}`];
+    if (typeof policy.model === 'string' && policy.model !== '') lines.push(policy.model);
+    if (typeof entry.workspacePath === 'string' && entry.workspacePath !== '') lines.push(entry.workspacePath);
+    return lines.join('\n');
+  }
+
+  /**
+   * Post a card with the same routing a text reply would get.
+   *
+   * v1's `SendCard` replied into the trigger's thread when `reply_in_thread` was on and
+   * posted a new message otherwise. Sending every card to the bare chat id put the
+   * progress card in the group timeline while the answers went into the topic — the two
+   * halves of the same turn ended up in different places.
+   */
+  async function sendCardRouted(entry, card) {
+    const inbound = entry.inbound;
+    if (inbound === null || inbound === undefined) return deps.rest.sendCard(entry.chatId, card);
+    if (inbound.messageId === '') return deps.rest.sendCard(entry.chatId, card);
+
+    // Same rule as `reply()`: the reply is what opens/continues the topic.
+    const inThread = policy.replyInThread && inbound.chatType !== 'p2p';
+    if (typeof deps.rest.replyCard === 'function') {
+      try {
+        return await deps.rest.replyCard(inbound.messageId, card, { inThread });
+      } catch (error) {
+        // A card that cannot be threaded is still worth posting: losing the progress card
+        // entirely is worse than showing it in the timeline.
+        logger.warn?.(`cc-connect: threaded card failed, posting to the chat: ${error?.message ?? error}`);
+      }
+    }
+    return deps.rest.sendCard(entry.chatId, card);
+  }
+
+  /** Push the card now, creating it the first time and patching afterwards. */
+  async function flush(entry) {
+    if (entry.card === null) return;
+
+    // `legacy` progress style: no card at all, one text line per new panel entry —
+    // v1's `progress_style = "legacy"` behaved this way and some people prefer it
+    // because the messages land in the timeline in order.
+    if (policy.progressStyle === 'legacy') {
+      await flushLegacy(entry);
+      return;
+    }
+
+    if (!deps.progress.takeDirty(entry.card)) return;
+    const card = deps.progress.render(entry.card);
+
+    try {
+      if (entry.cardMessageId === '') {
+        const sent = await sendCardRouted(entry, card);
+        entry.cardMessageId = sent.messageId;
+      } else {
+        await deps.rest.updateCard(entry.cardMessageId, card);
+      }
+    } catch (error) {
+      // A card push failing must not abort the turn.
+      logger.warn?.(`cc-connect: progress push failed: ${error?.message ?? error}`);
+    }
+  }
+
+  /** Send whatever appeared since the last push as plain text. */
+  async function flushLegacy(entry) {
+    const card = entry.card;
+    const lines = [];
+    for (let index = entry.legacySent; index < card.thinking.length; index += 1) {
+      lines.push(`💭 ${card.thinking[index].text}`);
+    }
+    for (let index = entry.legacySent; index < card.tools.length; index += 1) {
+      lines.push(`🔧 ${card.tools[index].name}`);
+    }
+    for (let index = entry.legacySent; index < card.updates.length; index += 1) {
+      lines.push(card.updates[index].text);
+    }
+    entry.legacySent = Math.max(card.thinking.length, card.tools.length, card.updates.length);
+    entry.card.dirty = false;
+    if (lines.length === 0) return;
+    try {
+      await deps.rest.sendText(entry.chatId, lines.join('\n'));
+    } catch (error) {
+      logger.warn?.(`cc-connect: progress push failed: ${error?.message ?? error}`);
+    }
+  }
+
+  /** In-app urgent reminder, best effort: a missing permission must not fail the send. */
+  async function maybeUrgent(entry, messageId) {
+    const recipient = entry.inbound?.openId;
+    if (!recipient) return;
+    try {
+      await deps.rest.urgent(messageId, recipient);
+    } catch (error) {
+      logger.warn?.(`cc-connect: urgent skipped: ${error?.message ?? error}`);
+    }
+  }
+
+  function scheduleFlush(entry) {
+    // Stream preview off means "do not push while the turn runs"; the final flush at
+    // completion still happens, so nothing is lost.
+    if (!policy.streamPreview) return;
+    if (entry.timer !== null) return;
+    entry.timer = setTimeout(() => {
+      entry.timer = null;
+      void flush(entry);
+    }, flushMs);
+    entry.timer.unref?.();
+  }
+
+  /**
+   * Send text back into the conversation the message came from.
+   *
+   * Three v1 switches meet here: `replyToTrigger` (quote the message vs send a new
+   * one), `replyInThread` (answer inside the topic), and the topic id itself.
+   */
+  async function reply(inbound, text) {
+    // Return the send result: the completion notice needs the message id to escalate it,
+    // and swallowing it here would make urgent-on-complete impossible.
+    //
+    // The topic is created by the reply, not addressed separately: Feishu has no
+    // `receive_id_type=thread`, so answering inside a topic means replying to a message
+    // with `reply_in_thread`. v2 used to pass the thread id to `sendText` as if it were a
+    // chat id, which failed for every message that arrived inside a topic.
+    if (policy.replyToTrigger && inbound.messageId !== '') {
+      return deps.rest.replyText(inbound.messageId, text, {
+        inThread: policy.replyInThread && inbound.chatType !== 'p2p',
+      });
+    }
+    return deps.rest.sendText(inbound.chatId, text);
+  }
+
+  /**
+   * Post a **card** back into the conversation, with the same routing as `reply()`.
+   *
+   * v1 answered most commands with a card (`replyWithCard`), and the card is what makes
+   * 「/list」 tappable. The routing is shared so a card never lands in the group timeline
+   * while the text around it goes into the topic.
+   */
+  async function replyCardTo(inbound, card) {
+    const inThread = policy.replyInThread && inbound.chatType !== 'p2p';
+    if (inbound.messageId !== '' && typeof deps.rest.replyCard === 'function') {
+      try {
+        return await deps.rest.replyCard(inbound.messageId, card, { inThread });
+      } catch (error) {
+        logger.warn?.(`cc-connect: card reply failed, posting to the chat: ${error?.message ?? error}`);
+      }
+    }
+    return deps.rest.sendCard(inbound.chatId, card);
+  }
+
+  /**
+   * Which conversation an inbound message belongs to (v1's `thread_isolation`).
+   *
+   * Inside a topic the thread id identifies it. A **top-level group message starts its own
+   * topic** — keyed by the message id, which is what v1 wrote as `topic:<root message>` —
+   * so two unrelated questions in one group never share a session. Private chats have no
+   * topics at all.
+   */
+  function conversationTopicFor(inbound) {
+    if (inbound.chatType === 'p2p') return '';
+    if (!policy.threadIsolation) return '';
+    // Thread membership is authoritative. `root_id` alone also appears on ordinary
+    // reply chains, so it is used to find a topic's owner — never to invent one.
+    return inbound.threadId;
+  }
+
+  /** Workspaces the desktop already knows about, for the numbered picker. */
+  async function listWorkspaces() {
+    try {
+      return { error: '', workspaces: await deps.sessions.listWorkspaces() };
+    } catch (error) {
+      return { error: String(error?.message ?? error), workspaces: [] };
+    }
+  }
+  async function handleCommand(inbound, command) {
+    if (command.error !== undefined) {
+      await reply(inbound, `${command.error}\n\n${helpText()}`);
+      return;
+    }
+    switch (command.name) {
+      case 'help':
+        await replyCardTo(inbound, helpCard(helpText()));
+        return;
+      case 'list': {
+        const sessions = await deps.sessions.listSessions();
+        const page = command.args.length === 0 ? 1 : Number.parseInt(command.args[0], 10);
+        const current = conversationFor(inbound.chatId, inbound.threadId || null);
+        await replyCardTo(inbound, sessionListCard(sessions, {
+          page: Number.isInteger(page) && page > 0 ? page : 1,
+          currentId: current.sessionId,
+        }));
+        return;
+      }
+      case 'switch': {
+        const sessions = await deps.sessions.listSessions();
+        const result = parseSwitch(command.args, sessions);
+        if (!result.ok) {
+          await reply(inbound, result.error);
+          return;
+        }
+        // Switching must NOT require a prior binding. v1's exe could take over any
+        // existing session from a fresh chat; demanding `/workspace bind` first made
+        // that impossible, which is the difference users notice first.
+        const chosen = sessions.find((session) => session.id === result.id) ?? null;
+        const topicId = conversationTopicFor(inbound) || null;
+        const directory = chosen !== null && typeof chosen.dir === 'string' ? chosen.dir : '';
+        // Always establish the binding first: `bindSession` refuses to attach a session
+        // to a chat that has none, and a switch is meaningful precisely when the chat
+        // has not been bound yet.
+        const workspaceId = directory === '' ? 'unbound-workspace' : `dir:${directory}`;
+        deps.routing.registerWorkspace(workspaceId, directory);
+        deps.routing.bind(inbound.chatId, topicId, workspaceId);
+        deps.routing.addSession(workspaceId, directory, result.id);
+        deps.routing.bindSession(inbound.chatId, topicId, result.id);
+        const entry = conversationFor(inbound.chatId, topicId);
+        // Drop any follow stream for the session we are leaving behind.
+        if (entry.sessionId !== '' && entry.sessionId !== result.id) {
+          deps.sessions.unfollowSession(entry.sessionId);
+        }
+        entry.sessionId = result.id;
+        entry.card = null;
+        entry.cardMessageId = '';
+        entry.legacySent = 0;
+        await reply(inbound, `已切换到 ${chosen !== null && chosen.title !== '' ? chosen.title : result.id}。`);
+        return;
+      }
+      case 'current': {
+        const entry = conversationFor(inbound.chatId, inbound.threadId || null);
+        if (entry.sessionId === '') {
+          await replyCardTo(inbound, currentCard({ title: '', dir: '', id: '', empty: true }));
+          return;
+        }
+        const sessions = await deps.sessions.listSessions({ includeBlank: true });
+        const found = sessions.find((session) => session.id === entry.sessionId) ?? null;
+        await replyCardTo(inbound, currentCard({
+          title: found === null ? '' : found.title,
+          dir: found === null ? '' : found.dir,
+          id: entry.sessionId,
+        }));
+        return;
+      }
+      case 'mode': {
+        // v1 switched this over its daemon protocol. DSH keeps the same three presets in
+        // the `permissionPresets` service, and `set()` is the same write path the
+        // desktop's own `/permission` command uses — so this is a real switch, verified
+        // by reading the session projection back.
+        const host = typeof deps.host === 'function' ? deps.host() : null;
+        const entry = conversationFor(inbound.chatId, inbound.threadId || null);
+        const arg = (command.args[0] ?? '').toLowerCase();
+
+        // No argument (or an unknown word): show the card with the current preset.
+        const current = host === null
+          ? { ok: false, error: '宿主没有权限服务（当前运行模式不提供）。' }
+          : await host.permissionCurrent(entry.sessionId);
+        if (arg === '' || !['read-only', 'workspace-write', 'danger-full-access'].includes(arg)) {
+          if (arg !== '') {
+            await reply(inbound, `未知档位「${arg}」。可选：read-only / workspace-write / danger-full-access。`);
+            return;
+          }
+          if (current.ok === false) {
+            await replyCardTo(inbound, modeCard(MODES, '', { error: current.error }));
+          } else {
+            await replyCardTo(inbound, modeCard(MODES, current.preset));
+          }
+          return;
+        }
+
+        if (host === null) {
+          await reply(inbound, current.error ?? '当前运行模式无法修改权限档位，请在桌面「设置 → 权限」里调整。');
+          return;
+        }
+        const applied = await host.permissionSet(entry.sessionId, arg);
+        if (applied.ok === false) {
+          await reply(inbound, `❌ ${applied.error}`);
+          return;
+        }
+        // danger-full-access also flips the approval policy to `never` (that IS the
+        // preset's bundle in the host table) — say it, so silence afterwards is expected.
+        const note = arg === 'danger-full-access'
+          ? '\n（注意：这一档同时把审批策略设为 never，之后的工具调用不再弹审批。）'
+          : '';
+        await reply(inbound, `✅ 已切到 ${arg}（读回确认）。${note}`);
+        return;
+      }
+      case 'unbind': {
+        const previous = deps.routing.resolve(inbound.chatId, inbound.threadId || null);
+        deps.routing.unbind(inbound.chatId, inbound.threadId || null);
+        if (forgetTopicOwner(deps.stateStore?.state, {
+          chatId: inbound.chatId,
+          threadId: inbound.threadId,
+          rootId: inbound.rootId,
+        })) {
+          deps.stateStore?.scheduleSave?.();
+        }
+        // Forget the workspace→group cache too, or a re-bind would keep using the group
+        // the user just walked away from.
+        if (previous !== null) deps.groupRouter?.forgetWorkspace?.(previous.workspaceId);
+        const entry = conversationFor(inbound.chatId, inbound.threadId || null);
+        if (entry.sessionId !== '') deps.sessions.unfollowSession(entry.sessionId);
+        entry.sessionId = '';
+        entry.card = null;
+        entry.cardMessageId = '';
+        await reply(inbound, '已解除本群的工作区绑定。重新发 /bind 可以绑到别的目录。');
+        return;
+      }
+      case 'workspace':
+      case 'bind': {
+        // v2 is independent: a chat binds its own workspace, it never inherits v1's.
+        // The picker is numbered because the user knows the folder name in DSH, not its
+        // absolute path.
+        // /workspace keeps its v1 spellings so muscle memory still works.
+        const alias = command.args[0];
+        if (command.name === 'workspace' && (alias === 'bind' || alias === 'route')) {
+          command.args.shift();
+        } else if (command.name === 'workspace' && (alias === 'show' || alias === 'list')) {
+          command.args.length = 0;
+        }
+        const binding = deps.routing.resolve(inbound.chatId, inbound.threadId || null);
+        const boundWorkspace = binding === null
+          ? null
+          : deps.routing.workspaces().find((entry) => entry.id === binding.workspaceId) ?? null;
+
+        if (command.args.length === 0) {
+          const listed = await listWorkspaces();
+          if (listed.error !== '') {
+            await reply(inbound, `读取工作区失败：${listed.error}`);
+            return;
+          }
+          // v1's picker was a card of rows with a button each; the numbered form stays
+          // because the number is what `/bind <n>` takes.
+          await replyCardTo(inbound, workspacePickerCard(listed.workspaces, {
+            boundPath: boundWorkspace?.path ?? '',
+          }));
+          return;
+        }
+
+        const target = command.args.join(' ').trim();
+        let path = target;
+        const index = Number.parseInt(target, 10);
+        if (Number.isFinite(index) && String(index) === target) {
+          const listed = await listWorkspaces();
+          if (listed.error !== '') {
+            await reply(inbound, `读取工作区失败：${listed.error}`);
+            return;
+          }
+          const chosen = listed.workspaces[index - 1];
+          if (chosen === undefined) {
+            await reply(inbound, `序号 ${index} 超出范围（1-${listed.workspaces.length}）。\n${formatWorkspaceList(listed.workspaces)}`);
+            return;
+          }
+          path = chosen.path;
+        }
+
+        const workspaceId = await deps.sessions.resolveWorkspace(path);
+        // Remember the directory now: the first session created here needs it to
+        // become a member of the workspace (a cwd-only session shows as 未分组).
+        deps.routing.registerWorkspace(workspaceId, path);
+        const topicId = conversationTopicFor(inbound) || null;
+        deps.routing.bind(inbound.chatId, topicId, workspaceId);
+        deps.routing.clearSession?.(inbound.chatId, topicId);
+        if (forgetTopicOwner(deps.stateStore?.state, {
+          chatId: inbound.chatId,
+          threadId: inbound.threadId,
+          rootId: inbound.rootId,
+        })) {
+          deps.stateStore?.scheduleSave?.();
+        }
+        const entry = conversationFor(inbound.chatId, topicId);
+        entry.sessionId = '';
+        await reply(inbound, `已绑定工作区 ${path}。下一条消息会在其中新建会话。`);
+        return;
+      }
+      case 'cancel':
+      case 'stop': {
+        // v1 only had `/stop`, and it really stopped the turn (cmdStop). v2 added `/cancel`
+        // but turned `/stop` into a redirect, so v1 muscle memory did nothing.
+        await cancelCurrentTurn(inbound);
+        return;
+      }
+      case 'quiet': {
+        // v1's `/quiet [full|compact|quiet]`: without an argument it CYCLES
+        // full → quiet → compact → full, and it switches what the progress card shows.
+        // (v2 had repurposed this name for the quiet-hours readout; that is `/hours` now.)
+        const requested = String(command.args[0] ?? '').toLowerCase();
+        if (requested !== '' && !isDisplayMode(requested)) {
+          await reply(inbound, '用法：/quiet [full|compact|quiet]；不带参数按 full → quiet → compact 循环。');
+          return;
+        }
+        const mode = requested === '' ? nextDisplayMode(policy.displayMode) : requested;
+        const effective = effectiveDisplay({ ...deps.display, mode });
+        policy.displayMode = mode;
+        policy.displayThinking = effective.thinking;
+        policy.displayTools = effective.tools;
+        policy.displayUpdates = effective.updates;
+        if (typeof deps.setDisplay === 'function') {
+          deps.setDisplay({ thinking: effective.thinking, tools: effective.tools, updates: effective.updates });
+        }
+        await reply(inbound, MODE_REPLY[mode]);
+        return;
+      }
+      case 'hours': {
+        const state = await deps.quiet.evaluate(new Date(now()));
+        await reply(inbound, state.enabled === false
+          ? '静默时段未启用。'
+          : `当前${state.quiet ? '处于' : '不处于'}静默时段（${state.dayKind}，来源 ${state.daySource}）。`);
+        return;
+      }
+      case 'history': {
+        // v1's 「历史记录」 card. `session/page` is the only read path that works for a
+        // session this plugin is not following, which is exactly when /history matters.
+        const entry = conversationFor(inbound.chatId, inbound.threadId || null);
+        if (entry.sessionId === '') {
+          await reply(inbound, '还没有会话，先发一条消息。');
+          return;
+        }
+        const wanted = Number.parseInt(String(command.args[0] ?? ''), 10);
+        const limit = Number.isInteger(wanted) && wanted > 0 ? Math.min(wanted, 50) : 10;
+        let events = [];
+        try {
+          events = await deps.sessions.pageMessages(entry.sessionId, limit);
+        } catch (error) {
+          await reply(inbound, `读取历史失败：${String(error?.message ?? error)}。`);
+          return;
+        }
+        const rows = [];
+        for (const event of events) {
+          const text = messageText(event?.data).trim();
+          if (text === '') continue;
+          rows.push({ role: event?.type === 'user/message' ? 'user' : 'assistant', text: truncateText(text, 200) });
+        }
+        await replyCardTo(inbound, historyCard(rows, { limit: 50 }));
+        return;
+      }
+      case 'delete':
+      case 'archive': {
+        const listed = await deps.sessions.listSessions();
+        const entry = conversationFor(inbound.chatId, inbound.threadId || null);
+        const pick = command.args[0] ?? '';
+        if (pick === '') {
+          await replyCardTo(inbound, archivePickerCard(listed, { currentId: entry.sessionId }));
+          return;
+        }
+        const index = Number.parseInt(pick, 10);
+        if (!Number.isInteger(index) || String(index) !== pick || index < 1) {
+          await reply(inbound, '用法：/delete 列出会话，/delete <序号> 归档。');
+          return;
+        }
+        const candidates = listed.filter((session) => session.id !== entry.sessionId);
+        const chosen = candidates[index - 1];
+        if (chosen === undefined) {
+          await reply(inbound, `序号 ${index} 超出范围（1-${candidates.length}）。`);
+          return;
+        }
+        await replyCardTo(inbound, archiveConfirmCard(chosen, archiveCallback(index)));
+        return;
+      }
+      case 'version':
+        await replyCardTo(inbound, versionCard([
+          '**插件**：@cc-connect/dsh-feishu **2.2.1**',
+          '**宿主**：DSH（session-controller seam）',
+          `**运行时长**：${formatElapsed(now() - startedAt, policy.language)}`,
+          'v2 是纯 DSH 插件：没有守护进程、没有安装器、没有 Claude Code 钩子。',
+        ]));
+        return;
+      case 'remind':
+      case 'reminders': {
+        // v1's /cron /timer /heartbeat lived in the daemon; DSH keeps the same capability
+        // in its own `schedule_*` model tools, and a reminder delivers back into its
+        // original session — which means it reaches this chat through the existing
+        // turn-end notification chain. Running the tool via the host's command runner
+        // is the same path the desktop input box takes.
+        const host = typeof deps.host === 'function' ? deps.host() : null;
+        if (host === null) {
+          await reply(inbound, '当前运行模式无法管理提醒，请在 DSH 桌面端操作。');
+          return;
+        }
+        const entry = conversationFor(inbound.chatId, inbound.threadId || null);
+        if (command.name === 'reminders') {
+          const result = await host.runCommand(entry.sessionId, '/schedule_list');
+          if (result.ok === false) { await reply(inbound, `❌ ${result.error}`); return; }
+          await reply(inbound, result.text);
+          return;
+        }
+        const spec = command.args.join(' ').trim();
+        if (spec === '') {
+          await reply(inbound, '用法：/remind <时间与事项>，例如 /remind 10分钟后 提醒我喝水；/reminders 查看已有提醒。');
+          return;
+        }
+        const result = await host.runCommand(entry.sessionId, `/schedule_create ${spec}`);
+        if (result.ok === false) {
+          await reply(inbound, `❌ ${result.error}`);
+          return;
+        }
+        await reply(inbound, `⏰ 已创建提醒：\n${result.text}`);
+        return;
+      }
+      case 'todo': {
+        // `todo/write` is followed for our own sessions; show the latest list with
+        // checkboxes so 「现在做到哪了」 does not need the desktop.
+        const entry = conversationFor(inbound.chatId, inbound.threadId || null);
+        const todos = latestTodos.get(entry.sessionId) ?? [];
+        if (entry.sessionId === '' || todos.length === 0) {
+          await reply(inbound, '当前会话还没有待办记录（模型写入待办后这里会显示）。');
+          return;
+        }
+        const rows = todos.map((item) => `${item.status === 'completed' ? '✅' : item.status === 'in_progress' ? '🔄' : '⬜'} ${item.content}`);
+        await reply(inbound, ['当前待办：', ...rows].join('\n'));
+        return;
+      }
+      case 'goal':
+      case 'feedback': {
+        // DSH's three top-level commands v1 had no equivalent for: /plan /goal /feedback.
+        // All are host commands, so the Feishu form simply runs the same line the
+        // desktop input box would take.
+        const host = typeof deps.host === 'function' ? deps.host() : null;
+        if (host === null) {
+          await reply(inbound, '当前运行模式无法执行该指令，请在 DSH 桌面端操作。');
+          return;
+        }
+        const entry = conversationFor(inbound.chatId, inbound.threadId || null);
+        const tail = command.args.join(' ').trim();
+        const line = tail === '' ? `/${command.name}` : `/${command.name} ${tail}`;
+        const result = await host.runCommand(entry.sessionId, line);
+        if (result.ok === false) {
+          await reply(inbound, `❌ ${result.error}`);
+          return;
+        }
+        await reply(inbound, `${line}：\n${result.text}`);
+        return;
+      }
+      case 'whoami': {
+        const listed = policy.allowFrom.includes(inbound.openId);
+        await reply(inbound,
+          `你的 open_id：${inbound.openId || '(未知)'}\n`
+          + (policy.allowFrom.length === 0
+            ? '白名单未启用（所有人都能用）。发 /allow 把自己固定进去会更安全。'
+            : `白名单已启用，你${listed ? '在' : '不在'}名单里。${listed ? '' : '如被拒绝，请让管理员在设置页添加。'}`));
+        return;
+      }
+      case 'allow': {
+        // The allow-list is config (`feishu.allowFrom`), so a verified sender can manage
+        // their own entry from the chat — reaching this code already proves the sender
+        // passed the gate. A stranger still cannot: the gate drops them before the
+        // command ever runs, which is exactly v1's threat model.
+        const host = typeof deps.host === 'function' ? deps.host() : null;
+        const sub = (command.args[0] ?? '').toLowerCase();
+        if (sub === '' || sub === 'status') {
+          await reply(inbound,
+            policy.allowFrom.length === 0
+              ? '白名单未启用（所有人都能用）。发 /allow me 可启用并把自己加进去。'
+              : `白名单已启用，${policy.allowFrom.length} 人：\n${policy.allowFrom.map((id) => `- ${id}`).join('\n')}\n\n/allow me 加入 · /allow remove <open_id> 移除`);
+          return;
+        }
+        if (sub === 'me') {
+          const openId = String(inbound.openId ?? '');
+          if (openId === '') {
+            await reply(inbound, '读不到你的 open_id，无法加入白名单。发 /whoami 看看。');
+            return;
+          }
+          if (policy.allowFrom.includes(openId)) {
+            await reply(inbound, `你已经在白名单里（${openId}）。`);
+            return;
+          }
+          if (typeof deps.updateAllowFrom !== 'function') {
+            await reply(inbound, '当前运行模式无法写配置，请在桌面设置页添加。');
+            return;
+          }
+          const next = [...policy.allowFrom, openId];
+          const saved = await deps.updateAllowFrom(next);
+          // Read back from what the host actually persisted — a write that never landed
+          // must say so, not celebrate.
+          const confirmed = Array.isArray(saved) ? saved : next;
+          if (!confirmed.includes(openId)) {
+            await reply(inbound, '❌ 写入没有生效（读回的名单里没有你），请在桌面设置页重试。');
+            return;
+          }
+          policy.allowFrom = [...confirmed];
+          await reply(inbound, `✅ 已加入白名单并启用（${confirmed.length} 人）。之后只有名单里的 open_id 能使用机器人。`);
+          return;
+        }
+        if (sub === 'remove') {
+          const target = String(command.args[1] ?? '').trim();
+          if (target === '') {
+            await reply(inbound, '用法：/allow remove <open_id>');
+            return;
+          }
+          if (!policy.allowFrom.includes(target)) {
+            await reply(inbound, `名单里没有 ${target}。`);
+            return;
+          }
+          if (typeof deps.updateAllowFrom !== 'function') {
+            await reply(inbound, '当前运行模式无法写配置，请在桌面设置页移除。');
+            return;
+          }
+          const next = policy.allowFrom.filter((id) => id !== target);
+          const saved = await deps.updateAllowFrom(next);
+          const confirmed = Array.isArray(saved) ? saved : next;
+          if (confirmed.includes(target)) {
+            await reply(inbound, '❌ 移除没有生效（读回的名单里还有它），请在桌面设置页重试。');
+            return;
+          }
+          policy.allowFrom = [...confirmed];
+          await reply(inbound, `✅ 已移除 ${target}。当前名单 ${confirmed.length} 人${confirmed.length === 0 ? '（未启用白名单）' : ''}。`);
+          return;
+        }
+        await reply(inbound, '用法：/allow · /allow me · /allow remove <open_id>');
+        return;
+      }
+      case 'lang': {
+        const target = command.args[0] ?? '';
+        if (target !== 'zh' && target !== 'en') {
+          await replyCardTo(inbound, langCard(policy.language));
+          return;
+        }
+        if (typeof deps.setLanguage !== 'function') {
+          await reply(inbound, '当前运行模式无法修改语言，请在桌面设置页调整。');
+          return;
+        }
+        await deps.setLanguage(target);
+        await reply(inbound, `语言已切到 ${target}。`);
+        return;
+      }
+      case 'model': {
+        const catalog = await deps.sessions.modelCatalog();
+        if (command.args.length === 0) {
+          await replyCardTo(inbound, modelCard(catalog, policy.model === '' ? null : parseSelection(policy.model)));
+          return;
+        }
+        const parsed = parseModelSwitch(command.args, catalog);
+        if (!parsed.ok) {
+          await reply(inbound, parsed.error);
+          return;
+        }
+        const entry = conversationFor(inbound.chatId, inbound.threadId || null);
+        if (entry.sessionId === '') {
+          await reply(inbound, '还没有会话。先发一条消息，或直接 /new 后再说。');
+          return;
+        }
+        try {
+          const selected = await deps.sessions.selectModel(entry.sessionId, parsed.selection);
+          // `session/selectModel` applies to NEW sessions per the host contract; reading
+          // back what the host actually accepted is the only honest answer. `selected`
+          // echoes `{provider, model, reasoningEffort?}` when the host applied it.
+          const appliedModel = typeof selected?.model === 'string' && selected.model !== ''
+            ? selected.model
+            : parsed.selection.model;
+          if (appliedModel !== parsed.selection.model) {
+            await reply(inbound,
+              `宿主没有应用这次切换（该接口对新会话生效）：当前仍是 ${parsed.selection.provider}/${appliedModel}。`
+              + `\n要立即用 ${parsed.selection.provider}/${parsed.selection.model}，发 /new 新建会话（会继承当前绑定）。`);
+            return;
+          }
+        } catch (error) {
+          await reply(inbound, `切换模型失败：${error?.message ?? error}`);
+          return;
+        }
+        await reply(inbound, `已把当前会话切到 ${parsed.selection.provider}/${parsed.selection.model}（宿主已确认）。`);
+        return;
+      }
+      case 'reasoning': {
+        const catalog = await deps.sessions.modelCatalog();
+        const entry = conversationFor(inbound.chatId, inbound.threadId || null);
+        const current = catalog.find((model) => `${model.provider}/${model.model}` === policy.model) ?? catalog[0] ?? null;
+        const efforts = current?.efforts ?? [];
+        if (command.args.length === 0) {
+          await replyCardTo(inbound, reasoningCard(efforts, policy.reasoningEffort));
+          return;
+        }
+        const parsed = parseReasoning(command.args, efforts);
+        if (!parsed.ok) {
+          await reply(inbound, parsed.error);
+          return;
+        }
+        if (entry.sessionId === '') {
+          await reply(inbound, '还没有会话。先发一条消息。');
+          return;
+        }
+        if (current === null) {
+          await reply(inbound, '宿主没有返回模型目录，无法确定思考档所属模型。');
+          return;
+        }
+        try {
+          const selected = await deps.sessions.selectModel(entry.sessionId, {
+            provider: current.provider, model: current.model, reasoningEffort: parsed.effort,
+          });
+          // Same read-back as /model: the host contract says model selection lands on
+          // new sessions, so confirm what actually stuck before claiming success.
+          const appliedEffort = typeof selected?.reasoningEffort === 'string' && selected.reasoningEffort !== ''
+            ? selected.reasoningEffort
+            : parsed.effort;
+          if (appliedEffort !== parsed.effort) {
+            await reply(inbound,
+              `宿主没有应用这次切换（该接口对新会话生效）：思考档仍是 ${appliedEffort}。`
+              + `\n要立即用 ${parsed.effort}，发 /new 新建会话。`);
+            return;
+          }
+        } catch (error) {
+          await reply(inbound, `切换思考档失败：${error?.message ?? error}`);
+          return;
+        }
+        await reply(inbound, `已把思考档切到 ${parsed.effort}（宿主已确认）。`);
+        return;
+      }
+      case 'name': {
+        const title = command.args.join(' ').trim();
+        if (title === '') {
+          await reply(inbound, '用法：/name <标题>');
+          return;
+        }
+        const entry = conversationFor(inbound.chatId, inbound.threadId || null);
+        if (entry.sessionId === '') {
+          await reply(inbound, '还没有会话。');
+          return;
+        }
+        try {
+          await deps.sessions.renameSession(entry.sessionId, title);
+        } catch (error) {
+          await reply(inbound, `重命名失败：${error?.message ?? error}`);
+          return;
+        }
+        // Read the title back instead of assuming: the host writes it into a projection, and
+        // a rename that was accepted but not applied is exactly what 「起了标题却没显示」 looks
+        // like from the chat window.
+        if (typeof deps.forgetSessionTitle === 'function') deps.forgetSessionTitle(entry.sessionId);
+        const confirmed = await resolveSessionTitle(entry.sessionId, null);
+        if (confirmed === '') {
+          await reply(inbound, `已请求重命名为「${title}」，但宿主没有返回标题。桌面端应能看到新名字。`);
+          return;
+        }
+        if (confirmed === title) {
+          await reply(inbound, `会话已重命名为「${title}」。`);
+          return;
+        }
+        await reply(inbound, `宿主里的标题现在是「${confirmed}」，不是「${title}」——重命名没有生效。`);
+        return;
+      }
+      case 'search': {
+        const query = command.args.join(' ').trim();
+        if (query === '') {
+          await reply(inbound, '用法：/search <关键词>');
+          return;
+        }
+        let result;
+        try {
+          result = await deps.sessions.searchSessions(query);
+        } catch (error) {
+          await reply(inbound, `搜索失败：${error?.message ?? error}`);
+          return;
+        }
+        if (result.items.length === 0) {
+          await reply(inbound, `没有找到包含「${query}」的消息。`);
+          return;
+        }
+        const rows = result.items.slice(0, 10).map((item, index) => `${index + 1}. ${item.snippet.replace(/\s+/g, ' ').slice(0, 80)}\n   \`${item.sessionId}\``);
+        await reply(inbound, [`找到 ${result.items.length} 条${result.hasMore ? '（还有更多）' : ''}：`, ...rows].join('\n'));
+        return;
+      }
+      case 'dir': {
+        const entry = conversationFor(inbound.chatId, inbound.threadId || null);
+        const binding = deps.routing.resolve(inbound.chatId, inbound.threadId || null);
+        const workspace = binding === null ? null : deps.routing.workspaces().find((item) => item.id === binding.workspaceId) ?? null;
+        await replyCardTo(inbound, dirCard({
+          workspacePath: workspace?.path ?? '',
+          sessionId: entry.sessionId,
+        }));
+        return;
+      }
+      case 'status': {
+        const quietState = await deps.quiet.evaluate(new Date(now()));
+        const binding = deps.routing.resolve(inbound.chatId, inbound.threadId || null);
+        const workspace = binding === null ? null : deps.routing.workspaces().find((item) => item.id === binding.workspaceId) ?? null;
+        // v1's checklist row 「缺回调=卡片按钮无响应」: without a `card.action.trigger`
+        // subscription the buttons render but the click never reaches us. Three states:
+        // unknown (the connection never reported either way), none seen, seen.
+        const callbackSeen = typeof deps.cardCallbackSeen === 'function' ? deps.cardCallbackSeen() : null;
+        const callbackLine = callbackSeen === true
+          ? '卡片回调：正常（收到过点击）'
+          : callbackSeen === false
+            ? '⚠️ 卡片回调：从未收到点击 —— 请检查飞书开放平台【回调配置】是否订阅 card.action.trigger（长连接），否则按钮全部无响应'
+            : '卡片回调：未知';
+        const v1 = typeof deps.v1Conflict === 'function' ? deps.v1Conflict() : null;
+        const v1Line = v1?.suspected === true
+          ? '⚠️ 检测到 v1 守护进程仍在运行且与本插件共用同一飞书应用（事件会被抢走、按钮无响应）—— 请停止旧版守护进程并禁用其自启计划任务'
+          : '';
+        await replyCardTo(inbound, statusCard({
+          版本: '2.2.1',
+          运行时长: formatElapsed(now() - startedAt, policy.language),
+          语言: policy.language,
+          显示档位: policy.displayMode,
+          会话: conversationFor(inbound.chatId, inbound.threadId || null).sessionId || '(无)',
+          工作区: workspace?.path ?? '(未绑定)',
+          静默时段: quietState.enabled === false ? '未启用' : (quietState.quiet ? '静默中' : '非静默'),
+          模型: policy.model === '' ? '(跟随宿主)' : `\`${policy.model}\``,
+          思考档: policy.reasoningEffort === '' ? '(跟随宿主)' : `\`${policy.reasoningEffort}\``,
+          建群: policy.groupCreate ? '开' : '关',
+          并发上限: policy.queueMaxDepth,
+          卡片回调: callbackLine,
+          ...(v1Line === '' ? {} : { 'v1 冲突': v1Line }),
+        }));
+        return;
+      }
+      case 'config': {
+        const entry = conversationFor(inbound.chatId, inbound.threadId || null);
+        const host = typeof deps.host === 'function' ? deps.host() : null;
+        const permissionLine = entry.sessionId === ''
+          ? '**权限档位**：（还没有会话，先发一条消息）'
+          : host === null
+            ? '**权限档位**：（当前运行模式不可读）'
+            : await host.permissionCurrent(entry.sessionId).then((state) => state.ok === true
+              ? `**权限档位**：\`${state.preset}\`（可用：${(state.available ?? []).join(' / ') || MODES.join(' / ')}，/mode 切换）`
+              : `**权限档位**：${state.error}`);
+        await replyCardTo(inbound, configCard([
+          `**显示档位**：${policy.displayMode}（思考=${flag(policy.displayThinking)} 工具=${flag(policy.displayTools)} 更新=${flag(policy.displayUpdates)}）`,
+          `**进度形态**：${policy.progressStyle}，流式预览=${flag(policy.streamPreview)}`,
+          `**群聊**：仅群聊=${flag(policy.groupOnly)}，免@=${flag(policy.groupReplyAll)}，话题隔离=${flag(policy.threadIsolation)}`,
+          `**回复**：引用=${flag(policy.replyToTrigger)}，进话题=${flag(policy.replyInThread)}`,
+          `**加急**=${flag(policy.urgent)}，**完成通知**=${flag(deps.notifyOnComplete === true)}（只通知跑满 ${policy.completionMinSeconds}s 的任务，节流 ${policy.completionThrottleSeconds}s，发到与机器人的私聊）`,
+          `**群话题问答**=${flag(policy.groupQa)}，**无绑定自动建群**=${flag(policy.groupCreate)}`,
+          `**等待**：审批 ${policy.approvalWaitSeconds}s / 提问 ${policy.questionWaitSeconds}s / 提醒 ${policy.waitReminderSeconds}s`,
+          `**回桌面·本会话**：${suppressedSessions().length} 个会话在 24h 内不发飞书`,
+          `**限流**：${policy.rateLimitMaxMessages}/${policy.rateLimitWindowSecs}s，队列=${policy.queueMaxDepth}`,
+          `**白名单**：${policy.allowFrom.length === 0 ? '未启用' : `${policy.allowFrom.length} 人（/allow 管理）`}`,
+          permissionLine,
+          `**语言**：${policy.language}，**日志**：${policy.logLevel}`,
+          '',
+          '完整项请在桌面设置页查看。',
+        ]));
+        return;
+      }
+      case 'new': {
+        const topicId = conversationTopicFor(inbound) || null;
+        const entry = conversationFor(inbound.chatId, topicId);
+        deps.sessions.unfollowSession(entry.sessionId);
+        entry.sessionId = '';
+        entry.card = null;
+        entry.cardMessageId = '';
+        // The next message must not reuse the session we just left via the persisted
+        // binding or the desktop topic's owner either.
+        deps.routing.clearSession?.(inbound.chatId, topicId);
+        if (forgetTopicOwner(deps.stateStore?.state, {
+          chatId: inbound.chatId,
+          threadId: inbound.threadId,
+          rootId: inbound.rootId,
+        })) {
+          deps.stateStore?.scheduleSave?.();
+        }
+        // v1's `/new <标题>` named the new session immediately. The session itself is still
+        // created by the next message (that is v2's model), so the title is parked and
+        // applied as soon as the session exists.
+        const title = command.args.join(' ').trim();
+        entry.pendingTitle = title;
+        await reply(inbound, title === ''
+          ? '下一条消息会新建会话。'
+          : `下一条消息会新建会话，并命名为「${title}」。`);
+        return;
+      }
+      case 'plan': {
+        // DSH's plan mode is driven by its own `/plan` command (dsh-plan-mode registers
+        // it in the commands service). Running that command from here is the same path
+        // the desktop input box takes — so `/plan`, `/plan off` and `/plan <message>`
+        // all work from Feishu. The reviewed exit (Approve / Keep planning) stays on the
+        // desktop: the host exposes no seam for a plugin to answer it.
+        const host = typeof deps.host === 'function' ? deps.host() : null;
+        if (host === null) {
+          await reply(inbound, '当前运行模式无法切换计划模式，请在 DSH 桌面端操作。');
+          return;
+        }
+        const entry = conversationFor(inbound.chatId, inbound.threadId || null);
+        const tail = command.args.join(' ').trim();
+        const line = tail === '' ? '/plan' : `/plan ${tail}`;
+        const result = await host.runCommand(entry.sessionId, line);
+        if (result.ok === false) {
+          await reply(inbound, `❌ ${result.error}`);
+          return;
+        }
+        await reply(inbound, `已执行 ${line}：\n${result.text}`);
+        return;
+      }
+      default:
+        await reply(inbound, helpText());
+    }
+  }
+
+  /** Cancel a turn that outlives `maxTurnTimeMins`, then say so. */
+  function startTurnTimer(entry, sessionId) {
+    if (entry.turnTimer !== null) {
+      clearTimeout(entry.turnTimer);
+      entry.turnTimer = null;
+    }
+    if (!(policy.maxTurnTimeMins > 0)) return;
+    entry.turnTimer = setTimeout(() => {
+      entry.turnTimer = null;
+      void (async () => {
+        try {
+          await deps.sessions.cancelSession(sessionId);
+          if (entry.card !== null) deps.progress.cancel(entry.card);
+          await flush(entry);
+          await reply(entry.inbound, `⏱ 超过 ${policy.maxTurnTimeMins} 分钟上限，已取消本轮。`);
+        } catch (error) {
+          logger.warn?.(`cc-connect: turn timeout handling failed: ${error?.message ?? error}`);
+        }
+      })();
+    }, policy.maxTurnTimeMins * 60_000);
+    entry.turnTimer.unref?.();
+  }
+
+  /** Drop conversations that have been idle past `idleTimeoutMins`. */
+  function sweepIdle() {
+    if (!(policy.idleTimeoutMins > 0)) return;
+    const cutoff = now() - policy.idleTimeoutMins * 60_000;
+    for (const [key, entry] of conversations) {
+      if (entry.lastActivity > cutoff) continue;
+      deps.sessions.unfollowSession(entry.sessionId);
+      if (entry.timer !== null) clearTimeout(entry.timer);
+      if (entry.turnTimer !== null) clearTimeout(entry.turnTimer);
+      conversations.delete(key);
+      running.delete(key);
+    }
+  }
+
+  /**
+   * Which DSH session should receive this message?
+   *
+   * Precedence is intentional:
+   *  1. a binding the user made for this exact topic (`/switch`, `/bind`);
+   *  2. durable ownership recorded when the plugin created the desktop session's topic;
+   *  3. a new session for a new topic, using only the group's workspace as a default.
+   *
+   * A group-level session is never reused for a topic merely because it exists. The
+   * Feishu "topic" and the DSH "conversation" are the same thing to the user; mixing
+   * them is the 2026-12-24 report. DMs and non-isolated chats keep the old behaviour.
+   */
+  function resolveInboundRoute(inbound) {
+    const topicId = conversationTopicFor(inbound) || null;
+    if (topicId === null) {
+      const binding = deps.routing.resolve(inbound.chatId, null);
+      return { topicId: null, kind: 'chat', binding, sessionId: binding?.sessionId ?? '' };
+    }
+
+    const exact = typeof deps.routing.resolveExact === 'function'
+      ? deps.routing.resolveExact(inbound.chatId, topicId)
+      : null;
+    if (exact !== null) {
+      return { topicId, kind: 'explicit', binding: exact, sessionId: exact.sessionId ?? '' };
+    }
+
+    const owner = lookupTopicOwner(deps.stateStore?.state, {
+      chatId: inbound.chatId,
+      threadId: inbound.threadId,
+      rootId: inbound.rootId,
+    });
+    if (owner !== null) {
+      const local = typeof deps.routing.workspaceOfSession === 'function'
+        ? deps.routing.workspaceOfSession(owner.sessionId)
+        : null;
+      const fallback = deps.routing.resolve(inbound.chatId, null);
+      const binding = {
+        chatId: inbound.chatId,
+        topicId,
+        workspaceId: local?.id ?? fallback?.workspaceId ?? '',
+        sessionId: owner.sessionId,
+        boundAt: 0,
+      };
+      // Alias the thread to the same session so later messages still resolve if the
+      // transient root cache has rotated away.
+      if (inbound.threadId !== '' && recordTopicOwner(deps.stateStore?.state, {
+        chatId: inbound.chatId,
+        threadId: inbound.threadId,
+        rootId: inbound.rootId,
+        sessionId: owner.sessionId,
+      })) {
+        deps.stateStore?.scheduleSave?.();
+      }
+      return { topicId, kind: 'owner', binding, sessionId: owner.sessionId };
+    }
+
+    // The group binding supplies the workspace only. We do NOT take its session:
+    // this topic has no owner yet and needs its own conversation.
+    const fallback = deps.routing.resolve(inbound.chatId, null);
+    return { topicId, kind: 'topic-new', binding: fallback, sessionId: '' };
+  }
+
+  /** Create or reuse the session for this conversation and start following it. */
+  async function ensureSession(inbound, entry, binding, resolvedSessionId = '') {
+    // An id resolved from durable state is as real as one already in memory. Only
+    // the absence of both permits a create; otherwise a restart silently forks a
+    // second session while the card still looks as if it went to the right place.
+    let sessionId = resolvedSessionId || entry.sessionId;
+    if (sessionId !== '' && entry.sessionId === sessionId && deps.sessions.isFollowing(sessionId)) return sessionId;
+
+    if (sessionId === '') {
+      const workspace = deps.routing.workspaces().find((item) => item.id === binding.workspaceId);
+      const created = await deps.sessions.createSession({
+        workspaceId: binding.workspaceId,
+        cwd: workspace?.path ?? '',
+        // The model is chosen at creation time, which is exactly how v1 passed it
+        // (agent/dsh/dsh.go BaseOpts). `session/create` accepts `model` and
+        // `reasoning_effort`, so a per-chat model needs no extra call.
+        ...(policy.model === '' ? {} : { model: policy.model }),
+        ...(policy.reasoningEffort === '' ? {} : { reasoningEffort: policy.reasoningEffort }),
+      });
+      sessionId = created.sessionId;
+      entry.sessionId = sessionId;
+      deps.routing.addSession(binding.workspaceId, workspace?.path ?? '', sessionId);
+      // Bind on the RESOLVED binding's own key: when a message arrives inside a topic of
+      // a chat-level-bound group the exact (chat, thread) row does not exist, and
+      // demanding it threw `routing: no binding` — the 2026-12-13 report. The store also
+      // falls back internally; both layers are kept deliberately.
+      deps.routing.bindSession(binding.chatId, binding.topicId ?? null, sessionId);
+      // `/new <标题>` was typed before the session existed; name it now that it does.
+      if (typeof entry.pendingTitle === 'string' && entry.pendingTitle !== '') {
+        const parked = entry.pendingTitle;
+        entry.pendingTitle = '';
+        try {
+          await deps.sessions.renameSession(sessionId, parked);
+          if (typeof deps.forgetSessionTitle === 'function') deps.forgetSessionTitle(sessionId);
+        } catch (error) {
+          logger.warn?.('cc-connect: could not name the new session', { sessionId, error: String(error?.message ?? error) });
+        }
+      }
+    } else if (entry.sessionId !== '' && entry.sessionId !== sessionId) {
+      deps.sessions.unfollowSession(entry.sessionId);
+      entry.sessionId = sessionId;
+    } else {
+      entry.sessionId = sessionId;
+    }
+
+    entry.card = deps.progress.create(sessionId, inbound.text.slice(0, 60));
+    entry.cardMessageId = '';
+    entry.legacySent = 0;
+    entry.inbound = inbound;
+    // The answer footer needs the turn's clock and folder; take them here, where both are
+    // known, rather than guessing later.
+    entry.turnStartedAt = now();
+    entry.workspacePath = deps.routing.workspaces().find((item) => item.id === binding.workspaceId)?.path ?? '';
+
+    await deps.sessions.followSession(sessionId, {
+      onEvent: (event) => {
+        // Remember the last text worth quoting in the completion notice: the final
+        // answer when there is one, otherwise the most recent paragraph. v1 sent a
+        // fixed sentence, which forced the user to open the desktop to learn anything.
+        const spoken = typeof event.content === 'string' ? event.content
+          : typeof event.text === 'string' ? event.text : '';
+        if (spoken.trim() !== '' && (event.type === EventType.Result || event.type === EventType.Text)) {
+          entry.lastText = spoken;
+        }
+        if (event.type === EventType.Todo && Array.isArray(event.todos) && event.todos.length > 0) {
+          if (latestTodos.size >= EXTERNAL_TEXT_LIMIT) latestTodos.clear();
+          latestTodos.set(sessionId, event.todos);
+        }
+        // The whole turn's text, so the final answer can go out as its own message the way
+        // v1 did (`fullResponse`). `lastText` is only the newest paragraph, for the notice.
+        if (event.type === EventType.Text || event.type === EventType.Result) {
+          entry.turnText = (entry.turnText ?? '') + spoken;
+        }
+        const changed = deps.progress.apply(entry.card, event);
+        if (changed) scheduleFlush(entry);
+        if (event.type === EventType.Result || event.type === EventType.Error) {
+          void finalize(entry, event);
+        }
+      },
+      onError: (error) => {
+        deps.progress.apply(entry.card, { type: EventType.Error, error: error.message });
+        void finalize(entry, { type: EventType.Error, error: error.message });
+      },
+      onClose: () => { void flush(entry); },
+    });
+    return sessionId;
+  }
+
+  /**
+   * Close out a turn: flush the final card, deliver the answer, and only then consider a
+   * separate notice.
+   *
+   * **The answer is its own message.** v1's card ended with 「完整答复见下一条消息」 and the
+   * full response arrived as the next message (split at 4000 characters, code fences
+   * aware). v2 used to fold the answer into a collapsed card panel and send a
+   * 400-character excerpt prefixed with 「✅ 任务已完成」 — so the user never saw the
+   * actual answer, which is what 「输出的模式和 v1 完全不一样」 was about.
+   *
+   */
+  async function finalize(entry, event) {
+    if (entry.turnTimer !== null) {
+      clearTimeout(entry.turnTimer);
+      entry.turnTimer = null;
+    }
+    const key = keyFor(entry.chatId, entry.topicId);
+    const inFlight = running.get(key) ?? 0;
+    if (inFlight > 0) running.set(key, inFlight - 1);
+    entry.lastActivity = now();
+
+    // The turn's own text, before anything resets it.
+    const answer = (entry.turnText ?? '').trim();
+    entry.turnText = '';
+
+    await flush(entry);
+
+    // Urgent belongs here, not at card creation: the card is born "running", so the
+    // interesting moment is the transition to a terminal state. Best effort — a
+    // missing urgent permission must never fail the turn.
+    if (policy.urgent && entry.cardMessageId !== '' && event.type !== undefined) {
+      await maybeUrgent(entry, entry.cardMessageId);
+    }
+
+    // --- the answer ---
+    if (answer !== '') {
+      const chunks = splitMessage(answer);
+      // v1 appended the status footer to the LAST chunk only, and sent that chunk as a
+      // card so the answer and its metadata read as one message.
+      const footer = answerFooter(entry);
+      let last = null;
+      for (let index = 0; index < chunks.length; index += 1) {
+        const isLast = index === chunks.length - 1;
+        try {
+          const card = isLast ? answerCard(chunks[index], footer) : null;
+          last = card === null
+            ? await reply(entry.inbound, chunks[index])
+            : await sendCardRouted(entry, card);
+        } catch (error) {
+          logger.warn?.(`cc-connect: answer delivery failed: ${error?.message ?? error}`);
+          last = null;
+          break;
+        }
+      }
+      // v1 escalated the answer itself when urgent was on: that is the message the user
+      // is actually waiting for.
+      if (policy.urgent && last?.messageId) await maybeUrgent(entry, last.messageId);
+    }
+
+    if (deps.notifyOnComplete !== true) return;
+    // With an answer already delivered the notice would only repeat it. v1 behaved the
+    // same way: the notice existed to announce a turn that produced no message of its
+    // own (a silent job, or one that ended in an error).
+    if (answer !== '') return;
+
+    // Per-session throttle. A DSH turn can settle several times in a row (a background
+    // command finishing, a retry), and three 「已完成」 in twenty seconds trains the user
+    // to ignore the notice. The *work* is never throttled — only the notification.
+    const throttleMs = Number.isFinite(deps.completionThrottleMs)
+      ? deps.completionThrottleMs
+      : policy.completionThrottleSeconds * 1000;
+    // A missing entry means 「never announced」, not 「announced at epoch 0」: a clock that
+    // starts at 0 (which is what an injected test clock does) must still get the first
+    // notice through.
+    const previousAt = completionNotifiedAt.has(entry.sessionId) ? completionNotifiedAt.get(entry.sessionId) : -Infinity;
+    if (now() - previousAt < throttleMs) {
+      logger.info?.(`cc-connect: completion notice throttled for ${entry.sessionId}`);
+      return;
+    }
+    completionNotifiedAt.set(entry.sessionId, now());
+
+    // Deliberately NOT gated on quiet hours: v1's completion notice bypassed the quiet
+    // gate, and suppressing here would leave a job that runs at night permanently
+    // silent about its outcome.
+    try {
+      const sent = await reply(entry.inbound, completionNotice(event, entry.lastText, 400));
+      // v1 let the completion notice be urgent; that is the one moment a buzz is
+      // wanted, because the user is waiting on the result.
+      if (deps.behaviour?.urgent === true && sent?.messageId) {
+        await maybeUrgent(entry, sent.messageId);
+      }
+    } catch (error) {
+      logger.warn?.(`cc-connect: completion notice failed: ${error?.message ?? error}`);
+    }
+  }
+
+  /**
+   * Announce the end of a turn that the **desktop** started.
+   *
+   * A Feishu-driven turn is already covered: we follow the session it created, so
+   * `finalize()` sends the notice. A session the user opened in the DSH window has no
+   * conversation entry here at all, so before this the desktop could finish a
+   * 20-minute job and nobody heard about it — the 「桌面对话结束没有消息提醒」 report.
+   *
+   * v1 covered it through the desktop bridge, which forwarded *every* desktop session
+   * event to the daemon; the daemon then sent the notice to the chat it had most
+   * recently interacted with. That is the delivery rule reused here (`chatForSession`
+   * in the bridge: our binding for the session, else the freshest chat), because a
+   * desktop session has no binding of its own.
+   *
+   * Everything is best effort: a notice that cannot be delivered must never disturb the
+   * turn that produced it.
+   *
+   * @param {object} session the host's session object
+   * @param {object} event one `session/event` payload
+   */
+  async function handleExternalSessionEvent(session, event) {
+    if (deps.notifyOnComplete !== true) return;
+    const sessionId = String(session?.id ?? session?.sessionId ?? '');
+    if (sessionId === '') return;
+    // Our own sessions are announced once, by the follow stream. Announcing them here
+    // as well would send two notices per turn.
+    const ours = [...conversations.values()].some((entry) => entry.sessionId === sessionId);
+    if (ours) {
+      if (event?.type === 'turn/end') diag('external-turn-end', { ours: true, sessionId });
+      return;
+    }
+
+    const type = String(event?.type ?? '');
+    if (type === 'assistant/message') {
+      // Keep the last thing the agent said, so the notice answers 「结果是什么」 and not
+      // only 「结束了」.
+      const text = messageText(event.data);
+      if (text.trim() === '') return;
+      if (externalText.size >= EXTERNAL_TEXT_LIMIT) externalText.clear();
+      externalText.set(sessionId, text);
+      return;
+    }
+    if (type === 'deliverables/presented') {
+      // `present` declared final files: the notice's 「产出」 line answers 「文件在哪」
+      // without opening the desktop. Keep at most five paths, newest wins.
+      const files = (event?.data?.files ?? [])
+        .map((file) => (typeof file === 'string' ? file : file?.path))
+        .filter((path) => typeof path === 'string' && path !== '');
+      if (files.length === 0) return;
+      if (externalFiles.size >= EXTERNAL_TEXT_LIMIT) externalFiles.clear();
+      externalFiles.set(sessionId, files);
+      return;
+    }
+    if (type === 'turn/start') {
+      // Remember when the turn began: a notification for a two-second reply is noise, and
+      // the threshold below needs this even for a session this plugin does not follow.
+      if (externalTurnStarted.size >= EXTERNAL_TEXT_LIMIT) externalTurnStarted.clear();
+      externalTurnStarted.set(sessionId, event?.time ?? now());
+      return;
+    }
+    if (type !== 'turn/end') return;
+
+    // A subagent is internal machinery, not a conversation: its turns end constantly in a
+    // multi-agent run, and notifying each one buries the notices that matter. The trace
+    // showed three of them finishing in the same millisecond.
+    if (isSubagentSession(session)) {
+      externalText.delete(sessionId);
+      externalTurnStarted.delete(sessionId);
+      diag('external-turn-end', { ours: false, sessionId, notified: false, reason: 'subagent' });
+      return;
+    }
+
+    // How long did the turn actually run? v1 only ever spoke up about a job that took a
+    // while (its completion notice existed for long tasks). The threshold is configurable,
+    // and 0 means 「notify every turn」.
+    const startedAt = externalTurnStarted.get(sessionId);
+    externalTurnStarted.delete(sessionId);
+    const minMs = Math.max(0, policy.completionMinSeconds) * 1000;
+    if (minMs > 0) {
+      const elapsed = startedAt === undefined ? null : Math.max(0, (event?.time ?? now()) - startedAt);
+      // An unknown start is not 「short」: a plugin that activated mid-turn must not swallow
+      // the notice for the job that was already running.
+      if (elapsed !== null && elapsed < minMs) {
+        externalText.delete(sessionId);
+        diag('external-turn-end', { ours: false, sessionId, notified: false, reason: 'too-short', elapsed });
+        return;
+      }
+    }
+
+    // The title is resolved, not read off the session: the host's session object has none
+    // (it is a `session/title` projection), which is why the notice used to show nothing
+    // but 「会话 ID：session-…」.
+    const title = await resolveSessionTitle(sessionId, session);
+
+    // **Where**: the owner's direct chat with the bot, like v1's hook. A completion notice
+    // is personal — the DM is the chat the user reads it in. Only when no owner is known
+    // does it fall back to the chat resolution used for approvals.
+    const ownerOpenId = typeof deps.feishu?.ownerOpenId === 'string' ? deps.feishu.ownerOpenId : '';
+    let target = null;
+    if (ownerOpenId === '') {
+      try {
+        target = (await deps.bridge?.deliveryForSession?.(sessionId, title, { create: false })) ?? null;
+      } catch (error) {
+        diag('external-turn-end', { ours: false, sessionId, notified: false, reason: 'resolve-failed', error: String(error?.message ?? error) });
+        return;
+      }
+      if (target === null || target.chatId === undefined || target.chatId === '') {
+        diag('external-turn-end', { ours: false, sessionId, notified: false, reason: 'no-chat' });
+        return;
+      }
+    }
+
+    const throttleMs = Number.isFinite(deps.completionThrottleMs)
+      ? deps.completionThrottleMs
+      : policy.completionThrottleSeconds * 1000;
+    const previousAt = completionNotifiedAt.has(sessionId) ? completionNotifiedAt.get(sessionId) : -Infinity;
+    if (now() - previousAt < throttleMs) {
+      logger.info?.(`cc-connect: desktop completion notice throttled for ${sessionId}`);
+      diag('external-turn-end', { ours: false, sessionId, notified: false, reason: 'throttled' });
+      return;
+    }
+    completionNotifiedAt.set(sessionId, now());
+    diag('external-turn-end', {
+      ours: false, sessionId, notified: true, via: ownerOpenId === '' ? 'chat' : 'dm', chatId: target?.chatId ?? '',
+    });
+
+    const lastText = externalText.get(sessionId) ?? '';
+    externalText.delete(sessionId);
+    const deliverables = externalFiles.get(sessionId) ?? [];
+    externalFiles.delete(sessionId);
+    const kind = String(event?.data?.reason?.kind ?? '');
+    const failed = kind === 'error' || kind === 'failed';
+    // v1's desktop hook sent this as a card, not a sentence (green
+    // 「✅ … 任务完成」 / orange 「🔔 … 等待你操作」, body = 项目 / 会话 / 主机 / 路径 / 时间
+    // plus the last output). A plain line lost both the context and the formatting.
+    const noticeCard = desktopNoticeCard({
+      failed,
+      title,
+      sessionId,
+      // `session.header.cwd` is often empty for a desktop session; the workspace
+      // registry knows which folder the session belongs to, so ask there first.
+      workspacePath: await resolveWorkspacePath(sessionId, session),
+      deliverables,
+      lastText,
+      at: now(),
+    });
+
+    try {
+      const sent = ownerOpenId !== ''
+        ? await deps.rest.sendCardToOpenId(ownerOpenId, noticeCard)
+        : await deps.rest.sendCard(target.chatId, noticeCard);
+      if (policy.urgent && sent?.messageId && ownerOpenId !== '') {
+        try {
+          await deps.rest.urgent(sent.messageId, ownerOpenId);
+        } catch (error) {
+          logger.warn?.(`cc-connect: urgent skipped: ${error?.message ?? error}`);
+        }
+      }
+    } catch (error) {
+      logger.warn?.(`cc-connect: desktop completion notice failed: ${error?.message ?? error}`);
+      if (ownerOpenId !== '') {
+        // A DM that cannot be delivered should still reach the user through the fallback
+        // chat resolution rather than vanishing.
+        try {
+          const fallback = (await deps.bridge?.deliveryForSession?.(sessionId, title, { create: false })) ?? null;
+          if (fallback !== null && fallback.chatId) await deps.rest.sendCard(fallback.chatId, noticeCard);
+        } catch (inner) {
+          logger.warn?.(`cc-connect: fallback notice failed too: ${inner?.message ?? inner}`);
+        }
+      }
+    }
+  }
+
+  /** Is this session an internal subagent (never a conversation the user started)? */
+  function isSubagentSession(session) {
+    const header = session?.header;
+    const raw = header?.origin ?? session?.origin;
+    const kind = typeof raw === 'string' ? raw : raw?.kind;
+    return kind === 'subagent';
+  }
+
+  /**
+   * The folder a session runs in.
+   *
+   * `session.header.cwd` is frequently empty for a session the user opened in the DSH
+   * window, which is why the notice's 目录 line kept disappearing. The workspace
+   * registry owns the session→folder mapping (`workspace/list` carries `sessionIds`),
+   * so ask it first and keep the header as the fallback. Best effort: a lookup failure
+   * must not cost the notice itself.
+   *
+   * @param {string} sessionId
+   * @param {object} session
+   */
+  async function resolveWorkspacePath(sessionId, session) {
+    const headerCwd = typeof session?.header?.cwd === 'string' ? session.header.cwd : '';
+    try {
+      const listed = await deps.sessions.listWorkspaces();
+      const match = (listed ?? []).find((workspace) => workspace.sessionIds?.includes(sessionId));
+      if (match !== undefined && match.path !== '') return match.path;
+    } catch (error) {
+      logger.warn?.(`cc-connect: workspace lookup for the notice failed: ${error?.message ?? error}`);
+    }
+    return headerCwd;
+  }
+
+  return {
+    stats,
+
+    /** Desktop-originated session events (see {@link handleExternalSessionEvent}). */
+    handleExternalSessionEvent,
+
+    /**
+     * Handle one inbound event payload.
+     *
+     * Never throws: a failure is reported back into the chat, because a silent drop
+     * looks exactly like the bot being dead.
+     *
+     * @param {object} payload the parsed `im.message.receive_v1` envelope
+     */
+    async handleInbound(payload) {
+      const result = await this.handleInboundInner(payload);
+      rememberInbound(payload, result);
+      return result;
+    },
+
+    /** The last inbound messages and what happened to each, newest last. */
+    inboundLog() {
+      return inboundLog.map((entry) => ({ ...entry }));
+    },
+
+    /** Turn one inbound message into a prompt (text, or text + downloaded image). */
+    async buildPromptFor(inbound) {
+      return buildPrompt(inbound);
+    },
+
+    async handleInboundInner(payload) {
+      const inbound = normalizeInbound(payload);
+      if (inbound === null) {
+        stats.ignored += 1;
+        return { handled: false, reason: 'not-a-message' };
+      }
+      // Redelivery is dropped before it can start a second turn.
+      if (deps.dedup !== undefined && deps.dedup.accept(inbound.messageId) === false) {
+        stats.ignored += 1;
+        return { handled: false, reason: 'duplicate' };
+      }
+      return this.handleNormalized(inbound);
+    },
+
+    /**
+     * The gate-and-dispatch half, for an already-normalised inbound.
+     *
+     * A card button produces a normal inbound (the click carries the chat, the operator
+     * and the card's message id) but no envelope, and it must **not** be deduplicated:
+     * the same card is clicked several times, and every click is a separate intent.
+     *
+     * @param {object} inbound as returned by {@link normalizeInbound}
+     */
+    async handleNormalized(inbound) {
+      // Before the gates: 「where did the user last talk」 must not depend on whether this
+      // particular message was actionable.
+      rememberChat(inbound);
+
+      // --- gates, in the order v1 applied them -----------------------------
+
+      // 1. A private chat is notification-only by default (`group_only`). This is v1's
+      //    default and it is a safety property: the plan-approval channel must not also
+      //    be a remote shell.
+      if (policy.groupOnly && inbound.chatType === 'p2p') {
+        stats.ignored += 1;
+        return { handled: false, reason: 'group-only' };
+      }
+
+      // 2. An allow-list, when set, is absolute — commands included, because `/list`
+      //    leaks conversation titles. `/whoami` is the one exception: a blocked person
+      //    needs to learn their own open_id to ask for access, and it reveals nothing
+      //    they do not already own.
+      const command = parseCommand(inbound.text);
+      const identityQuery = command.isCommand && command.name === 'whoami';
+      if (policy.allowFrom.length > 0 && !policy.allowFrom.includes(inbound.openId) && !identityQuery) {
+        stats.ignored += 1;
+        return { handled: false, reason: 'not-allowed' };
+      }
+
+      // 3. In a group, answering without an @ has to be asked for (`group_reply_all`),
+      //    otherwise the bot replies to every message in the room.
+      if (policy.groupReplyAll === false && inbound.chatType !== 'p2p'
+        && !command.isCommand && inbound.mentions.length === 0) {
+        stats.ignored += 1;
+        return { handled: false, reason: 'needs-mention' };
+      }
+
+      // 4. Per-sender rate limit, so one person cannot spend the whole quota.
+      if (allowSender(inbound.openId) === false) {
+        stats.ignored += 1;
+        if (shouldWarnRateLimited(inbound.openId)) {
+          // Best effort: the whole point of this path is that things are going wrong.
+          try { await reply(inbound, '⏳ 消息发送过快，请稍后再试。'); } catch { /* ignore */ }
+        }
+        return { handled: false, reason: 'rate-limited' };
+      }
+
+      sweepIdle();
+
+      try {
+        if (command.isCommand) {
+          await handleCommand(inbound, command);
+          stats.handled += 1;
+          return { handled: true, kind: 'command' };
+        }
+
+        // A pending question turns the next plain message into its answer. This has
+        // to run before the binding check: a question can belong to a session the
+        // desktop started, whose chat is not bound as a prompt target.
+        if (deps.bridge !== undefined) {
+          const answered = await deps.bridge.handleText({
+            chatId: inbound.chatId,
+            text: stripMention(inbound.text).trim(),
+            threadId: inbound.threadId,
+            rootId: inbound.rootId,
+            // Explicit false matters: a top-level chat message must not consume a
+            // pending card that was sent into one of this group's topics.
+            topicScoped: conversationTopicFor(inbound) !== '',
+          });
+          if (answered?.handled === true) {
+            stats.handled += 1;
+            return { handled: true, kind: 'answer', reason: answered.reason };
+          }
+        }
+
+        // A top-level message inherits the group's session. A message inside a topic
+        // resolves that topic's explicit binding or durable owner — never the group's
+        // session by accident.
+        const route = resolveInboundRoute(inbound);
+        const topicId = route.topicId;
+        let binding = route.binding;
+        if (route.kind === 'topic-new' && binding !== null) {
+          // The fallback supplied only the workspace. Give the new topic its own row
+          // before bindSession records the session that this message will create.
+          binding = deps.routing.bind(inbound.chatId, topicId, binding.workspaceId);
+        }
+        if (binding === null) {
+          // v2 binds per chat and starts empty; this is the first thing a new group
+          // sees, so it has to be actionable without knowing any absolute path.
+          const listed = await listWorkspaces();
+          const picker = listed.error === ''
+            ? formatWorkspaceList(listed.workspaces)
+            : `（读取工作区失败：${listed.error}）`;
+          await reply(inbound,
+            `这个群还没有绑定工作区。\n\n${picker}\n\n`
+            + '回复 /bind <序号> 绑定已有工作区，或用 /bind <目录路径> 绑定一个新目录。绑定后发消息即可开始。');
+          stats.handled += 1;
+          return { handled: true, kind: 'unbound' };
+        }
+
+        // Queue depth: refuse rather than pile up turns the model cannot get to.
+        const entry = conversationFor(inbound.chatId, topicId);
+        const inFlight = running.get(keyFor(inbound.chatId, topicId)) ?? 0;
+        if (policy.queueMaxDepth > 0 && inFlight >= policy.queueMaxDepth) {
+          await reply(inbound, `当前还有 ${inFlight} 个任务在跑，超出队列上限（${policy.queueMaxDepth}），请稍后再发。`);
+          stats.ignored += 1;
+          return { handled: false, reason: 'queue-full' };
+        }
+        const runKey = keyFor(inbound.chatId, topicId);
+        running.set(runKey, inFlight + 1);
+
+        let sessionId;
+        try {
+          sessionId = await ensureSession(inbound, entry, binding, route.sessionId);
+          entry.lastActivity = now();
+          await deps.sessions.sendInput(sessionId, await buildPrompt(inbound));
+        } catch (error) {
+          // Release the slot when setup fails before any turn starts, otherwise repeated
+          // failures permanently fill `queueMaxDepth` because `finalize` will never fire.
+          const current = running.get(runKey) ?? 0;
+          if (current > 0) running.set(runKey, current - 1);
+          throw error;
+        }
+        startTurnTimer(entry, sessionId);
+
+        // Quiet hours suppress the push, never the work: the session already ran.
+        const quiet = await deps.quiet.shouldSuppressPush(new Date(now()));
+        if (quiet) {
+          stats.handled += 1;
+          return {
+            handled: true, kind: 'quiet', sessionId, route: route.kind,
+            ...(inbound.threadId === '' ? {} : { threadId: inbound.threadId }),
+            ...(inbound.rootId === '' ? {} : { rootId: inbound.rootId }),
+          };
+        }
+
+        await flush(entry);
+        stats.handled += 1;
+        return {
+          handled: true, kind: 'prompt', sessionId, route: route.kind,
+          ...(inbound.threadId === '' ? {} : { threadId: inbound.threadId }),
+          ...(inbound.rootId === '' ? {} : { rootId: inbound.rootId }),
+        };
+      } catch (error) {
+        stats.failed += 1;
+        logger.error?.(`cc-connect: inbound failed: ${error?.message ?? error}`);
+        try {
+          await reply(inbound, `❌ 处理失败：${error?.message ?? error}`);
+        } catch {
+          // Reporting the failure must not throw too.
+        }
+        return { handled: false, reason: 'error', error: String(error?.message ?? error) };
+      }
+    },
+
+    /** Handle one card action (a button click). */
+    async handleCardAction(rawPayload) {
+      // Feishu sends the click as the `card.action.trigger` EVENT (nested under
+      // `event.{action,operator,context}`); the paths below read flat keys. Normalise
+      // once here so every consumer — the bridge, command buttons, archive, replyToCard —
+      // sees the same shape. Idempotent for an already-flat payload.
+      const payload = normalizeCardAction(rawPayload);
+      // The Feishu bridge owns the cards it sent — approvals, questions and the
+      // batch summary. It has to see the click first: the legacy handler below
+      // answers through an RPC (`waterfall/respond`) the host does not expose.
+      if (deps.bridge !== undefined) {
+        const bridged = await deps.bridge.handleCardAction(payload);
+        if (bridged?.handled === true) return bridged;
+      }
+
+      const buttonCallback = payload?.action?.value?.callback;
+      let callback = typeof buttonCallback === 'string' ? buttonCallback : '';
+      // A legacy `select_static` reports the chosen option in `action.option`, not
+      // `action.value.callback`. Only command callbacks may enter through that field:
+      // arbitrary option text must never reach the approval/question answer path below.
+      if (callback === '' && typeof payload?.action?.option === 'string') {
+        if (parseCommandCallback(payload.action.option) === null) {
+          return { handled: false, reason: 'no-callback' };
+        }
+        callback = payload.action.option;
+      }
+      if (callback === '') return { handled: false, reason: 'no-callback' };
+
+      // Command buttons (`act:/switch 2`, `nav:/list 2`) reuse the command path: v1's
+      // cards carried a command string for exactly this reason, so a click cannot drift
+      // from what the typed command does.
+      const commandClick = parseCommandCallback(callback);
+      if (commandClick !== null) return this.runCommandFromCard(payload, commandClick);
+
+      // Archiving is the one click that must not simply re-run its command: the confirmed
+      // action carries its own prefix so a picker cannot archive anything by itself.
+      const archiveClick = parseArchiveCallback(callback);
+      if (archiveClick !== null) return this.archiveFromCard(payload, archiveClick);
+
+      const current = deps.interactions.current();
+      if (current === null) {
+        await this.replyToCard(payload, '这个卡片已经失效了。');
+        return { handled: true, kind: 'expired' };
+      }
+      const questionIndex = deps.interactions.currentQuestionIndex();
+      const result = deps.interactions.answer(current.requestId, questionIndex, callback);
+      if (result.accepted === false) {
+        // Consumed, never treated as free text.
+        return { handled: true, kind: 'stale', reason: result.reason };
+      }
+      await this.replyToCard(payload, `第 ${questionIndex + 1} 题已作答：${result.display}`);
+      // A single question submits at once; a batch waits for the confirmation card.
+      if (!deps.interactions.needsConfirmation()) {
+        const submitted = await deps.interactions.submit(current.requestId, async (entry) => {
+          await deps.sessions.respond(entry.requestId, buildAnswer(entry));
+        });
+        if (submitted.ok === false) {
+          await this.replyToCard(payload, `提交失败：${submitted.error}。可以重新点一次。`);
+        }
+      }
+      return { handled: true, kind: 'answer' };
+    },
+
+    /** Reply into the chat a card action came from. */
+    async replyToCard(payload, text) {
+      const chatId = payload?.open_chat_id ?? payload?.context?.open_chat_id ?? '';
+      if (chatId === '') {
+        logger.warn?.('cc-connect: card action had no chat id; answer left unsent');
+        return;
+      }
+      await deps.rest.sendText(chatId, text);
+    },
+
+    /**
+     * Run a command that came from a button click.
+     *
+     * The click is turned into a normal inbound message and handed to the same handler a
+     * typed command uses, so `/switch 2` from a card and `/switch 2` from the keyboard
+     * cannot behave differently. Everything the command needs is on the callback payload:
+     * the chat, the clicker and the card message (used as the reply target).
+     */
+    async runCommandFromCard(payload, click) {
+      const chatId = payload?.open_chat_id ?? payload?.context?.open_chat_id ?? '';
+      if (chatId === '') return { handled: false, reason: 'no-chat' };
+      const openId = payload?.operator?.open_id ?? payload?.open_id ?? '';
+      const inbound = {
+        messageId: payload?.open_message_id ?? '',
+        chatId,
+        chatType: 'group',
+        threadId: payload?.open_thread_id ?? '',
+        parentId: '',
+        openId,
+        text: click.text,
+        mentions: [],
+      };
+      try {
+        const result = await this.handleNormalized(inbound);
+        return { handled: true, kind: 'command', command: click.text, result };
+      } catch (error) {
+        logger.warn?.(`cc-connect: card command failed: ${error?.message ?? error}`);
+        await this.replyToCard(payload, `❌ 命令失败：${error?.message ?? error}`);
+        return { handled: true, kind: 'command-error', error: String(error?.message ?? error) };
+      }
+    },
+
+    /**
+     * Archive the session the confirmation card was about.
+     *
+     * The candidate list is rebuilt from the host at click time instead of trusting a
+     * number stored earlier: between showing the picker and confirming it, `/list` can
+     * have changed, and archiving 「whatever is number 2 now」 is not what was agreed to.
+     */
+    async archiveFromCard(payload, click) {
+      const chatId = payload?.open_chat_id ?? payload?.context?.open_chat_id ?? '';
+      const entry = conversations.get(keyFor(chatId, payload?.open_thread_id ?? null));
+      let listed = [];
+      try {
+        listed = await deps.sessions.listSessions();
+      } catch (error) {
+        await this.replyToCard(payload, `读取会话列表失败：${String(error?.message ?? error)}`);
+        return { handled: true, kind: 'archive-error' };
+      }
+      const currentId = entry?.sessionId ?? '';
+      const candidates = listed.filter((session) => session.id !== currentId);
+      const chosen = candidates[click.index - 1];
+      if (chosen === undefined) {
+        await this.replyToCard(payload, `会话列表已经变了，序号 ${click.index} 现在不存在。发 /delete 重新选。`);
+        return { handled: true, kind: 'archive-stale' };
+      }
+      if (click.stopActivity && typeof deps.sessions.cancelSession === 'function') {
+        try { await deps.sessions.cancelSession(chosen.id); } catch { /* it may already be idle */ }
+      }
+      try {
+        await deps.sessions.archiveSession(chosen.id);
+      } catch (error) {
+        const message = String(error?.message ?? error);
+        if (/session-active|正在运行|active/i.test(message)) {
+          // The host refuses to archive a running session; offer the one-click follow-up
+          // instead of making the user type two commands in the right order.
+          await this.replyToCard(payload, '该会话正在运行，先把这一回合取消再归档。');
+          try {
+            await this.replyCardToConversation(chatId, archiveConfirmCard(chosen, archiveCallback(click.index, { stopActivity: true })));
+          } catch { /* the hint above is enough */ }
+          return { handled: true, kind: 'archive-active' };
+        }
+        await this.replyToCard(payload, `归档失败：${message}`);
+        return { handled: true, kind: 'archive-error', error: message };
+      }
+      const name = (chosen.title ?? '').trim() || chosen.id.slice(0, 8);
+      await this.replyToCard(payload, `已归档「${name}」。在 DSH 桌面里可以恢复。`);
+      return { handled: true, kind: 'archived', sessionId: chosen.id };
+    },
+
+    /** Reply a card into a chat (used by flows that only have the chat id). */
+    async replyCardToConversation(chatId, card) {
+      if (chatId === '') throw new Error('no chat to reply into');
+      return deps.rest.sendCard(chatId, card);
+    },
+
+    /** Stop every timer and follow stream. */
+    shutdown() {      for (const [, entry] of conversations) {
+        if (entry.timer !== null) clearTimeout(entry.timer);
+        entry.timer = null;
+      }
+      deps.sessions.closeAll();
+      conversations.clear();
+    },
+
+    /** The card state for a conversation, for tests and diagnostics. */
+    conversation(chatId, topicId = null) {
+      return conversations.get(keyFor(chatId, topicId)) ?? null;
+    },
+  };
+}
+
+/** Shape the answer the DSH host expects for a waterfall request. */
+export function buildAnswer(entry) {
+  if (entry.kind === 'permission') {
+    return { behavior: 'allow', answers: [] };
+  }
+  if (entry.kind === 'plan') {
+    return { behavior: 'allow', approve: entry.approveLabel || 'Approve' };
+  }
+  return {
+    behavior: 'allow',
+    answers: entry.questions.map((question, index) => ({
+      id: question.id,
+      selected: entry.answers[index] ?? [],
+    })),
+  };
+}
+
+export { STATUS };

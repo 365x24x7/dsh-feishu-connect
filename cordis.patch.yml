@@ -1,0 +1,19 @@
+# cc-connect v2 bundle patch.
+#
+# A bundle declares its own entry HERE, by PACKAGE NAME — that is the field the
+# Loader resolves. The profile's cordis.patch.yml is for overriding configuration of
+# entries that already exist; a bundle is expected to insert itself (compare
+# @local/dshswitch and dsh-ppt, whose patches both do exactly this).
+#
+# NO `config:` HERE, ON PURPOSE. The marketplace's hot-mount path only accepts a
+# "plain insert": a patch carrying config rows or expressions is classified as
+# `state: restart` and stays dormant until the desktop is restarted. Writing
+# `config: {}` — an empty object, seemingly harmless — is enough to lose hot
+# loading. All configuration lives in this plugin's own settings page and its
+# `~/.cc-connect-v2/config.json`, so nothing needs to travel through the patch.
+#
+# An earlier version left this file empty and inserted a `file:///...` URL into the
+# profile patch instead; nothing registered, and there was no console to say why.
+- insert:
+    - id: cc-connect-feishu
+      name: "@cc-connect/dsh-feishu"

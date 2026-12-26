@@ -1,0 +1,173 @@
+/**
+ * Feishu topic → DSH session ownership.
+ *
+ * `topicRoots` answers a different question: which message should new cards reply
+ * to, and when should that message be rotated (24 h). It cannot double as ownership:
+ * the Feishu topic stays alive after the cache entry expires, and an inbound text
+ * arrives with `root_id`/`thread_id` while the cache is keyed by `chat|session`.
+ *
+ * This registry is deliberately durable and small. A root message id is recorded by
+ * the group router as soon as it posts the topic heading; the first inbound message
+ * in that topic adds its `thread_id` alias. Lookups are always scoped by chat.
+ */
+
+/** Enough for years of normal use without letting state.json grow forever. */
+export const MAX_TOPIC_OWNERS = 2000;
+
+const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const rootKey = (rootId) => `r:${rootId}`;
+const threadKey = (threadId) => `t:${threadId}`;
+
+/**
+ * Normalise the persisted registry. A damaged entry is dropped; the rest of
+ * state.json remains usable.
+ */
+export function normaliseTopicOwners(raw) {
+  const owners = {};
+  if (!isObject(raw)) return owners;
+  for (const [chatId, bucket] of Object.entries(raw)) {
+    if (chatId === '' || !isObject(bucket)) continue;
+    const clean = {};
+    for (const [key, entry] of Object.entries(bucket)) {
+      if (!isObject(entry) || typeof entry.sessionId !== 'string' || entry.sessionId === '') continue;
+      const isRoot = key.startsWith('r:');
+      const isThread = key.startsWith('t:');
+      if (!isRoot && !isThread) continue;
+      const id = key.slice(2);
+      if (id === '') continue;
+      if (isRoot && entry.rootId !== undefined && entry.rootId !== id) continue;
+      if (isThread && entry.threadId !== undefined && entry.threadId !== id) continue;
+      const ts = Number(entry.ts);
+      clean[key] = {
+        sessionId: entry.sessionId,
+        ts: Number.isFinite(ts) ? ts : 0,
+        ...(isRoot ? { rootId: id } : { threadId: id }),
+        ...(typeof entry.rootId === 'string' && entry.rootId !== '' ? { rootId: entry.rootId } : {}),
+        ...(typeof entry.threadId === 'string' && entry.threadId !== '' ? { threadId: entry.threadId } : {}),
+      };
+    }
+    if (Object.keys(clean).length > 0) owners[chatId] = clean;
+  }
+  return owners;
+}
+
+/**
+ * Remember that a topic belongs to a session. Returns false only when an existing
+ * alias points at a different session; ownership is never silently overwritten.
+ *
+ * @param {object} state state.json contents
+ * @param {{chatId: string, rootId?: string, threadId?: string, sessionId: string, ts?: number}} input
+ */
+export function recordTopicOwner(state, input) {
+  const chatId = String(input?.chatId ?? '');
+  const sessionId = String(input?.sessionId ?? '');
+  const rootId = String(input?.rootId ?? '');
+  const threadId = String(input?.threadId ?? '');
+  const ts = Number.isFinite(input?.ts) ? input.ts : Date.now();
+  if (chatId === '' || sessionId === '' || (rootId === '' && threadId === '')) return false;
+  if (!isObject(state)) return false;
+  if (!isObject(state.topicOwners)) state.topicOwners = {};
+  const bucket = isObject(state.topicOwners[chatId]) ? state.topicOwners[chatId] : {};
+  state.topicOwners[chatId] = bucket;
+
+  const aliases = [];
+  if (rootId !== '') aliases.push([rootKey(rootId), { rootId }]);
+  if (threadId !== '') aliases.push([threadKey(threadId), { threadId }]);
+  for (const [key, extra] of aliases) {
+    const existing = bucket[key];
+    if (existing !== undefined && existing.sessionId !== sessionId) return false;
+  }
+  for (const [key, extra] of aliases) {
+    bucket[key] = {
+      ...bucket[key],
+      sessionId,
+      ts,
+      ...(rootId === '' ? {} : { rootId }),
+      ...(threadId === '' ? {} : { threadId }),
+      ...extra,
+    };
+  }
+  pruneTopicOwners(state);
+  return true;
+}
+
+/**
+ * Find the session that owns this topic. Thread alias first, then the root message
+ * id — both are required to be for this chat.
+ *
+ * @returns {{sessionId: string, rootId?: string, threadId?: string, ts: number}|null}
+ */
+export function lookupTopicOwner(state, input) {
+  const chatId = String(input?.chatId ?? '');
+  const bucket = state?.topicOwners?.[chatId];
+  if (chatId === '' || !isObject(bucket)) return null;
+  const threadId = String(input?.threadId ?? '');
+  const rootId = String(input?.rootId ?? '');
+  const found = (threadId !== '' ? bucket[threadKey(threadId)] : undefined)
+    ?? (rootId !== '' ? bucket[rootKey(rootId)] : undefined);
+  if (!isObject(found) || typeof found.sessionId !== 'string' || found.sessionId === '') return null;
+  return { ...found };
+}
+
+/** Remove the ownership of the topic identified by these Feishu ids. */
+export function forgetTopicOwner(state, input) {
+  const bucket = state?.topicOwners?.[String(input?.chatId ?? '')];
+  if (!isObject(bucket)) return false;
+  let removed = false;
+  for (const key of [rootKey(String(input?.rootId ?? '')), threadKey(String(input?.threadId ?? ''))]) {
+    if (key.slice(2) === '') continue;
+    if (bucket[key] !== undefined) {
+      delete bucket[key];
+      removed = true;
+    }
+  }
+  return removed;
+}
+
+/** Keep the registry bounded by discarding the least recently refreshed aliases. */
+export function pruneTopicOwners(state, limit = MAX_TOPIC_OWNERS) {
+  const flat = [];
+  for (const [chatId, bucket] of Object.entries(state?.topicOwners ?? {})) {
+    for (const [key, entry] of Object.entries(bucket)) {
+      flat.push({ chatId, key, ts: Number.isFinite(entry?.ts) ? entry.ts : 0 });
+    }
+  }
+  if (flat.length <= limit) return 0;
+  flat.sort((a, b) => a.ts - b.ts);
+  let removed = 0;
+  for (const row of flat.slice(0, flat.length - limit)) {
+    delete state.topicOwners[row.chatId][row.key];
+    removed += 1;
+  }
+  for (const [chatId, bucket] of Object.entries(state.topicOwners)) {
+    if (Object.keys(bucket).length === 0) delete state.topicOwners[chatId];
+  }
+  return removed;
+}
+
+/**
+ * Existing installations already have `topicRoots`. Seed durable ownership from them
+ * without changing ids or sending anything; new inbound code can then resolve topics
+ * created before this registry existed.
+ */
+export function seedTopicOwnersFromRoots(state) {
+  if (!isObject(state?.topicRoots) || !isObject(state)) return 0;
+  let added = 0;
+  for (const [key, entry] of Object.entries(state.topicRoots)) {
+    if (!isObject(entry) || typeof entry.rootId !== 'string' || entry.rootId === '') continue;
+    const separator = key.lastIndexOf('|');
+    if (separator <= 0) continue;
+    const chatId = key.slice(0, separator);
+    const sessionId = key.slice(separator + 1);
+    if (sessionId === '') continue;
+    const before = lookupTopicOwner(state, { chatId, rootId: entry.rootId });
+    if (before !== null && before.sessionId === sessionId) continue;
+    if (recordTopicOwner(state, {
+      chatId,
+      rootId: entry.rootId,
+      sessionId,
+      ts: Number.isFinite(Number(entry.ts)) ? Number(entry.ts) : 0,
+    })) added += 1;
+  }
+  return added;
+}

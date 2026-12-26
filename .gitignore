@@ -1,0 +1,19 @@
+node_modules/
+dist/
+*.log
+*.tgz
+.cache/
+.tmp/
+.idea/
+.vscode/
+.DS_Store
+.env
+.env.local
+*.tsbuildinfo
+coverage/
+
+# v1 config files (for reference only, not part of v2 plugin)
+config.toml
+notify_config.json
+workspace_bindings.json
+daemon.json

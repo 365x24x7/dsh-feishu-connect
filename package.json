@@ -1,0 +1,60 @@
+{
+    "name":  "@cc-connect/dsh-feishu",
+    "version":  "2.2.1",
+    "description":  "Feishu/Lark remote control for DeepSeek Harness: chat sessions, workspace routing, approval cards and a live progress card, configured entirely inside DSH.",
+    "type":  "module",
+    "main":  "./src/host/index.js",
+    "exports":  {
+                    ".":  "./src/host/index.js",
+                    "./client":  "./src/client/index.js",
+                    "./package.json":  "./package.json"
+                },
+    "dsh":  {
+                "bundle":  {
+                               "patch":  "./cordis.patch.yml"
+                           },
+                "client":  {
+                               "platform":  "web",
+                               "immediately":  true,
+                               "inject":  [
+                                              "@deepseek-ai/dsh-client-ui-settings"
+                                          ]
+                           }
+            },
+    "files":  [
+                  "src/",
+                  "cordis.patch.yml",
+                  "README.md",
+                  "LICENSE"
+              ],
+    "scripts":  {
+                    "test":  "node --test test/contract/*.test.js test/integration/*.test.js test/unit/*.test.js",
+                    "test:contract":  "node --test test/contract/*.test.js",
+                    "test:integration":  "node --test test/integration/*.test.js",
+                    "test:unit":  "node --test test/unit/*.test.js",
+                    "prepack":  "node --test test/contract/*.test.js test/integration/*.test.js test/unit/*.test.js"
+                },
+    "keywords":  [
+                     "dsh",
+                     "deepseek",
+                     "deepseek-harness",
+                     "feishu",
+                     "lark",
+                     "remote",
+                     "ai-agent",
+                     "dsh-plugin"
+                 ],
+    "author":  "cc-connect contributors",
+    "license":  "MIT",
+    "homepage":  "https://github.com/365x24x7/dsh-feishu-connect#readme",
+    "bugs":  {
+                 "url":  "https://github.com/365x24x7/dsh-feishu-connect/issues"
+             },
+    "repository":  {
+                       "type":  "git",
+                       "url":  "git+https://github.com/365x24x7/dsh-feishu-connect.git"
+                   },
+    "engines":  {
+                    "node":  "\u003e=18.0.0"
+                }
+}
