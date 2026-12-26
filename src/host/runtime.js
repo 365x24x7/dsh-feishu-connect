@@ -999,7 +999,7 @@ export function createRuntime(deps) {
       }
       case 'version':
         await replyCardTo(inbound, versionCard([
-          '**插件**：@cc-connect/dsh-feishu **2.2.1**',
+          '**插件**：@cc-connect/dsh-feishu **1.0.0**',
           '**宿主**：DSH（session-controller seam）',
           `**运行时长**：${formatElapsed(now() - startedAt, policy.language)}`,
           'v2 是纯 DSH 插件：没有守护进程、没有安装器、没有 Claude Code 钩子。',
@@ -1326,7 +1326,7 @@ export function createRuntime(deps) {
           ? '⚠️ 检测到 v1 守护进程仍在运行且与本插件共用同一飞书应用（事件会被抢走、按钮无响应）—— 请停止旧版守护进程并禁用其自启计划任务'
           : '';
         await replyCardTo(inbound, statusCard({
-          版本: '2.2.1',
+          版本: '1.0.0',
           运行时长: formatElapsed(now() - startedAt, policy.language),
           语言: policy.language,
           显示档位: policy.displayMode,

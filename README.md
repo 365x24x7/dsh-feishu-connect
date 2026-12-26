@@ -1,4 +1,4 @@
-# dsh-feishu-connect — 在飞书里使用 DeepSeek Harness（v2.2.1）
+# dsh-feishu-connect — 在飞书里使用 DeepSeek Harness（v1.0.0）
 
 **简体中文** · [English](README.en.md)
 
@@ -126,15 +126,10 @@ npm run test:unit
 
 欢迎提交 Issue 和 Pull Request。开始前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)；提交日志、测试证据和隐私边界也写在那里。
 
-## 参考与许可
+## 来源与许可
 
-本仓库的公开目录、发布说明和贡献流程参考了以下项目；仅参考工程组织方式，没有复制它们的业务实现、文案或美术素材：
+本仓库的飞书 / Lark DSH 插件由 [cc-connect](https://github.com/chenhg5/cc-connect) 的飞书接入与 DSH 适配改造而来。原项目的名称、代码和相关权利归原作者与贡献者所有；上游采用 MIT License，原有版权与贡献者署名在本仓库中继续保留。
 
-- [STARDUSTLC666/dsh-slack](https://github.com/STARDUSTLC666/dsh-slack)（MIT）
-- [STARDUSTLC666/dsh-email](https://github.com/STARDUSTLC666/dsh-email)（MIT）
-- [STARDUSTLC666/dsh-hyperframes](https://github.com/STARDUSTLC666/dsh-hyperframes)（MIT）
-- [awesome-dsh-plugin/awesome-dsh-plugin](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin) 的收录规则（目录内容为 CC0-1.0）
+本仓库是在原插件基础上的独立整理和后续改造，不是 cc-connect 官方仓库，也不代表上游认可或维护本仓库。为兼容现有安装，包名、配置目录和部分接口名仍沿用 cc-connect 命名。
 
-完整说明见 [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md)。
-
-本项目使用 [MIT License](LICENSE)。代码和文档中的既有版权及贡献者归属继续保留。
+完整来源说明与既有署名见 [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md)。本项目使用 [MIT License](LICENSE)。

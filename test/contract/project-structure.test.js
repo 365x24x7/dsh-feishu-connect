@@ -18,7 +18,7 @@ test('package.json exists and has correct metadata', () => {
 
   const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
   assert.equal(pkg.name, '@cc-connect/dsh-feishu');
-  assert.equal(pkg.version, '2.2.1');
+  assert.equal(pkg.version, '1.0.0');
   assert.equal(pkg.type, 'module');
   assert(pkg.dsh, 'Missing dsh metadata');
   assert(pkg.dsh.bundle, 'Missing dsh.bundle config');

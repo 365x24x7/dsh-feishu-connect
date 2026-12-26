@@ -60,7 +60,7 @@ function secondsToMs(value) {
 // ~/.cc-connect-v2/last-activation.log, the Loader never evaluated the module — so the
 // problem is composition, not anything below. That distinction is worth one file write
 // because a plugin that fails silently has no other way to say so.
-  trace('module-evaluated', { version: '2.2.1', pid: typeof process !== 'undefined' ? process.pid : undefined });
+  trace('module-evaluated', { version: '1.0.0', pid: typeof process !== 'undefined' ? process.pid : undefined });
 
 export const name = '@cc-connect/dsh-feishu';
 // reload-marker v2: bumping this line forces the host to re-evaluate the whole module graph.
@@ -78,7 +78,7 @@ export const inject = ['webServer'];
 /** Route prefix owned by this plugin. Nothing else in the host may claim it. */
 const ROUTE = '/cc-connect-api';
 
-  const VERSION = '2.2.1';
+  const VERSION = '1.0.0';
 
 /**
  * Build the plugin state. Exported so tests exercise the real routes with plain

@@ -11,7 +11,7 @@ body:
     id: plugin-version
     attributes:
       label: 插件版本
-      description: package.json 或插件页显示的版本号，例如 2.2.1。
+      description: package.json 或插件页显示的版本号，例如 1.0.0。
     validations:
       required: true
   - type: input

@@ -1,4 +1,4 @@
-# dsh-feishu-connect — Use DeepSeek Harness from Feishu or Lark (v2.2.1)
+# dsh-feishu-connect — Use DeepSeek Harness from Feishu or Lark (v1.0.0)
 
 [简体中文](README.md) · **English**
 
@@ -126,15 +126,10 @@ Tests use Node's built-in test runner and need no dependency installation. CI ru
 
 Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) before starting; commit messages, test evidence, and privacy expectations are documented there.
 
-## References and licence
+## Source and licence
 
-The public repository layout, release notes, and contribution workflow were informed by these projects. Only engineering conventions were referenced; their business implementations, prose, and artwork were not copied:
+This Feishu / Lark plugin for DeepSeek Harness was adapted from the Feishu integration and DSH support in [cc-connect](https://github.com/chenhg5/cc-connect). The original project's name, code, and related rights belong to its authors and contributors. Upstream is published under the MIT License; the original copyright and contributor notices remain in place here.
 
-- [STARDUSTLC666/dsh-slack](https://github.com/STARDUSTLC666/dsh-slack) (MIT)
-- [STARDUSTLC666/dsh-email](https://github.com/STARDUSTLC666/dsh-email) (MIT)
-- [STARDUSTLC666/dsh-hyperframes](https://github.com/STARDUSTLC666/dsh-hyperframes) (MIT)
-- The listing guidelines of [awesome-dsh-plugin/awesome-dsh-plugin](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin); the catalogue data is CC0-1.0.
+This is an independent packaging and follow-up adaptation of the plugin, not an official cc-connect repository, and it is not endorsed or maintained by upstream. The package name, configuration directory, and some interface names retain cc-connect naming for compatibility with existing installations.
 
-See [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md) for the full note.
-
-This project is licensed under the [MIT License](LICENSE). Existing copyright and contributor notices remain in place.
+See [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md) for the full source note. This project is licensed under the [MIT License](LICENSE).
