@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞 / Security vulnerability
+    url: https://github.com/365x24x7/dsh-feishu-connect/security/advisories/new
+    about: 请私下报告漏洞，不要在公开 Issue 中发布凭据或利用细节。
+  - name: DeepSeek Harness
+    url: https://github.com/deepseek-ai/deepseek-harness
+    about: 宿主本身的问题请反馈给 DeepSeek Harness。

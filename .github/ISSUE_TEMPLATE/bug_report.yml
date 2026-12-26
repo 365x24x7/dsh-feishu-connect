@@ -1,0 +1,83 @@
+name: 缺陷报告
+description: 报告可以复现的错误、崩溃或不符合文档的行为
+title: "bug: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。提交前请移除 App Secret、访问令牌、cookie、真实会话内容和本机绝对路径。安全问题请用 Security 页面私下报告。
+  - type: input
+    id: plugin-version
+    attributes:
+      label: 插件版本
+      description: package.json 或插件页显示的版本号，例如 2.2.1。
+    validations:
+      required: true
+  - type: input
+    id: dsh-version
+    attributes:
+      label: DSH 版本
+      placeholder: 0.3.0-rc.5
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境
+      placeholder: Windows 11 / Node.js 24.16.0 / 桌面版
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: 出问题的部分
+      options:
+        - 飞书页或设置
+        - 会话、工作区或话题路由
+        - 审批、提问或计划卡片
+        - 过程卡或完成通知
+        - 图片、文件或权限
+        - 安装或升级
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 使用占位凭据和虚构会话数据。
+      placeholder: |
+        1. 在……
+        2. 发送……
+        3. 观察到……
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期结果
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 已脱敏的证据
+      description: 测试结果、/status 摘要或日志片段。不要粘贴完整配置文件或原始日志。
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前检查
+      options:
+        - label: 我搜索了已有 Issue，确认不是重复报告。
+          required: true
+        - label: 我已移除真实凭据、聊天内容和可直接识别的本机信息。
+          required: true
+        - label: 这不是需要私下报告的安全漏洞。
+          required: true
