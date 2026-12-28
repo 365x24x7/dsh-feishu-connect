@@ -583,3 +583,72 @@ test('bad credentials stop the connection instead of retrying forever', async ()
   assert.equal(FakeSocket.instances.length, 0, 'no socket is attempted with bad credentials');
   assert.match(connection.state.lastError, /514/);
 });
+
+test('a socket that was still connecting at stop() can never become live', async () => {
+  const seen = [];
+  const connection = makeConnection();
+  connection.on('event', (event) => seen.push(event));
+  await connection.start();
+  const connecting = FakeSocket.instances.at(-1);
+  // stop() while the handshake is still pending must invalidate and close it.
+  connection.stop();
+  assert.equal(connecting.closed, true, 'the connecting socket itself is closed');
+  connecting.open();
+  assert.equal(connection.state.state, 'disconnected', 'a late open cannot mark it connected');
+  connecting.receive(eventFrame({ event: { type: 'im.message.receive_v1' } }));
+  assert.equal(seen.length, 0, 'and it cannot deliver events');
+});
+
+test('closing an old-generation socket cannot disturb the replacement connection', async () => {
+  const connection = makeConnection();
+  await connection.start();
+  const first = FakeSocket.instances.at(-1);
+  first.open();
+  assert.equal(connection.state.connected, true);
+
+  connection.stop();
+  await connection.start();
+  const second = FakeSocket.instances.at(-1);
+  second.open();
+  assert.equal(connection.state.connected, true);
+
+  // The old socket's late close event used to run unconditionally: it marked the
+  // new connection reconnecting and scheduled another socket.
+  first.fire('close');
+  assert.equal(connection.state.connected, true, 'the new connection stays connected');
+  assert.equal(FakeSocket.instances.length, 2, 'no extra socket was scheduled');
+  connection.stop();
+});
+
+test('a message event is acknowledged only after the handler accepts or asks for retry', async () => {
+  const connection = createLongConnection({
+    appId: 'cli_abc',
+    appSecret: 'secret',
+    WebSocketImpl: FakeSocket,
+    fetchImpl: async () => jsonResponse(ENDPOINT_OK),
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  let release;
+  connection.on('event', () => new Promise((resolve) => { release = resolve; }));
+  await connection.start();
+  const socket = FakeSocket.instances.at(-1);
+  socket.open();
+
+  socket.receive(eventFrame({ header: { event_type: 'im.message.receive_v1' }, event: { message: {} } }, { seqId: 71 }));
+  let acks = socket.sentFrames().filter((frame) => headerValue(frame, 'biz_rt') === '0');
+  assert.equal(acks.length, 0, 'no ACK while the prompt is still being accepted');
+  release({ handled: true, kind: 'prompt' });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  acks = socket.sentFrames().filter((frame) => headerValue(frame, 'biz_rt') === '0');
+  assert.equal(acks.length, 1);
+  assert.equal(JSON.parse(acks[0].payload.toString('utf8')).code, 200);
+
+  socket.receive(eventFrame({ header: { event_type: 'im.message.receive_v1' }, event: { message: {} } }, { seqId: 72 }));
+  release({ handled: false, reason: 'error', ack: 'retry' });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  acks = socket.sentFrames().filter((frame) => headerValue(frame, 'biz_rt') === '0');
+  assert.equal(acks.length, 2);
+  assert.equal(JSON.parse(acks[1].payload.toString('utf8')).code, 500, 'a retryable failure asks Feishu to redeliver');
+  assert.equal(acks[1].SeqID, 72);
+  connection.stop();
+});

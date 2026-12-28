@@ -168,6 +168,13 @@ export function createLongConnection(options) {
   let pingTimer = null;
   let reconnectTimer = null;
   let stopped = false;
+  /**
+   * Monotonic connection generation. Every socket/open/message/close callback
+   * captures the generation that created it; anything from an older generation
+   * is ignored, so a socket still handshaking during stop() cannot later become
+   * the live socket, and its close cannot schedule a competing reconnect.
+   */
+  let connectionGeneration = 0;
   let serviceId = 0;
   let pingInterval = options.pingInterval ?? 2 * 60 * 1000;
   let cardActionAckMs = options.cardActionAckMs ?? DEFAULT_CARD_ACTION_ACK_MS;
@@ -233,6 +240,24 @@ export function createLongConnection(options) {
     } catch (error) {
       logger.warn?.(`feishu: send failed, queueing: ${error?.message ?? error}`);
       queue.push(frame);
+      return false;
+    }
+  }
+
+  /**
+   * Answer the socket that actually delivered a frame. ACKs/responses are tied to
+   * one connection's SeqID/LogID/service and must never enter the reconnect queue:
+   * replaying an old ACK on a new socket is meaningless and can crowd out real
+   * frames. If the generation already changed, the response is simply dropped.
+   */
+  function respond(frame, gen = connectionGeneration) {
+    if (stopped || gen !== connectionGeneration) return false;
+    if (socket === null || !socketReady) return false;
+    try {
+      socket.send(encodeFrame(frame));
+      return true;
+    } catch (error) {
+      logger.warn?.(`feishu: response send failed: ${error?.message ?? error}`);
       return false;
     }
   }
@@ -345,12 +370,26 @@ export function createLongConnection(options) {
           const timer = setTimeout(() => resolve({ toast: { type: 'info', content: '⏳ 处理中…' } }), cardActionAckMs);
           timer.unref?.();
         });
+        const gen = connectionGeneration;
         void Promise.race([pendingToast, timeout]).then((data) => {
-          send(responseFrame(frame, 200, data ?? { toast: { type: 'info', content: '✅ 已处理。' } }));
+          respond(responseFrame(frame, 200, data ?? { toast: { type: 'info', content: '✅ 已处理。' } }), gen);
         });
         return;
       }
-      send(responseFrame(frame));
+      // A message event is acknowledged only after the handler reports that the
+      // prompt was accepted (or definitively consumed). Returning `{ack:'retry'}`
+      // asks Feishu to redeliver; a thrown/rejected handler does the same.
+      if (eventType === 'im.message.receive_v1' && returned !== undefined && returned !== null
+        && typeof returned.then === 'function') {
+        const gen = connectionGeneration;
+        Promise.resolve(returned).then((result) => {
+          respond(responseFrame(frame, result?.ack === 'retry' ? 500 : 200), gen);
+        }, () => {
+          respond(responseFrame(frame, 500), gen);
+        });
+        return;
+      }
+      respond(responseFrame(frame));
       return;
     }
     if (type === MessageType.Card) {
@@ -360,7 +399,7 @@ export function createLongConnection(options) {
       return;
     }
     // Unknown data frame: acknowledge so it is not redelivered forever.
-    send(responseFrame(frame));
+    respond(responseFrame(frame));
   }
 
   /**
@@ -371,18 +410,23 @@ export function createLongConnection(options) {
    * and would also stall host activation on a slow network. Connection liveness is
    * reported through `state`, which is what the status route reads.
    */
-  async function connectOnce() {
+  async function connectOnce(gen = connectionGeneration) {
     const { url, clientConfig } = await negotiateEndpoint({
       appId: options.appId,
       appSecret: options.appSecret,
       domain: options.domain,
       fetchImpl: options.fetchImpl,
     });
+    if (stopped || gen !== connectionGeneration) return;
     if (Number.isFinite(clientConfig.pingInterval) && clientConfig.pingInterval > 0) {
       pingInterval = clientConfig.pingInterval;
     }
 
     const ws = new WebSocketImpl(url);
+    // Register before the handshake completes so stop() can close a connecting
+    // socket too (the old code only assigned it on `open`).
+    socket = ws;
+    socketReady = false;
     // Feishu frames are binary protobuf. The default `binaryType` is `blob`, which
     // `decodeFrame` cannot read; this one line is the difference between "connected"
     // and "actually hears anything". Pinned here, before any listener can fire.
@@ -394,6 +438,10 @@ export function createLongConnection(options) {
     let opened = false;
 
     ws.addEventListener('open', () => {
+      if (stopped || gen !== connectionGeneration) {
+        try { ws.close(); } catch { /* already closed */ }
+        return;
+      }
       opened = true;
       socket = ws;
       socketReady = true;
@@ -411,13 +459,19 @@ export function createLongConnection(options) {
       }
     });
 
-    ws.addEventListener('message', (message) => handleFrame(message.data));
+    ws.addEventListener('message', (message) => {
+      if (stopped || gen !== connectionGeneration) return;
+      handleFrame(message.data);
+    });
+    // The listener above runs for this socket only; handleFrame responses use the
+    // current generation captured at send time.
 
     ws.addEventListener('error', (error) => {
       logger.warn?.(`feishu: socket error: ${error?.message ?? 'unknown'}`);
     });
 
     ws.addEventListener('close', () => {
+      if (gen !== connectionGeneration) return;
       if (socket === ws) {
         socket = null;
         socketReady = false;
@@ -442,16 +496,16 @@ export function createLongConnection(options) {
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       if (stopped) return;
-      void attemptConnect();
+      void attemptConnect(connectionGeneration);
     }, delay);
     reconnectTimer.unref?.();
   }
 
-  async function attemptConnect() {
+  async function attemptConnect(gen = connectionGeneration) {
     try {
-      await connectOnce();
+      await connectOnce(gen);
     } catch (error) {
-      if (stopped) return;
+      if (stopped || gen !== connectionGeneration) return;
       if (error instanceof FeishuAuthError) {
         // Bad credentials cannot be retried into working; surface and stop.
         setState(state.markDisconnected, error);
@@ -486,9 +540,23 @@ export function createLongConnection(options) {
      */
     async start() {
       stopped = false;
+      connectionGeneration += 1;
+      // A direct second start() without stop() must not leave the prior socket open
+      // as an untracked second subscriber.
+      const previous = socket;
+      socket = null;
+      socketReady = false;
+      if (previous !== null) {
+        try { previous.close(); } catch { /* already closed */ }
+      }
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      const gen = connectionGeneration;
       setState(state.markConnecting);
       try {
-        await connectOnce();
+        await connectOnce(gen);
       } catch (error) {
         setState(state.markDisconnected, error);
         if (error instanceof FeishuAuthError) throw error;
@@ -498,6 +566,7 @@ export function createLongConnection(options) {
     },
     stop() {
       stopped = true;
+      connectionGeneration += 1;
       clearPing();
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer);

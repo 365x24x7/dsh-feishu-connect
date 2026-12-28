@@ -21,6 +21,7 @@ import { cardText } from '../support/card-text.js';
 
 function fakeRest() {
   const sent = [];
+  let cardCounter = 0;
   return {
     sent,
     async sendText(chatId, text) { sent.push({ kind: 'text', chatId, text }); return { messageId: 'om_t' }; },
@@ -28,8 +29,10 @@ function fakeRest() {
     async sendCard(chatId, card) { sent.push({ kind: 'card', chatId, card }); return { messageId: 'om_card' }; },
     // v1 routed cards through the reply API (and into the topic when isolated).
     async replyCard(messageId, card, options = {}) {
-      sent.push({ kind: 'reply-card', messageId, card, inThread: options.inThread === true });
-      return { messageId: 'om_rcard' };
+      cardCounter += 1;
+      const assignedId = `om_rcard_${cardCounter}`;
+      sent.push({ kind: 'reply-card', messageId, card, inThread: options.inThread === true, id: assignedId });
+      return { messageId: assignedId };
     },
     async updateCard(messageId, card) { sent.push({ kind: 'patch', messageId, card }); },
     async urgent() {},
@@ -82,6 +85,8 @@ function fakeSessions() {
     closeAll() {},
     /** Drive the follow stream for a session. */
     emit(sessionId, event) { handlers.get(sessionId)?.onEvent?.(event); },
+    error(sessionId, error) { handlers.get(sessionId)?.onError?.(error); },
+    close(sessionId, reason = 'ended') { handlers.get(sessionId)?.onClose?.(reason); },
   };
 }
 
@@ -570,4 +575,188 @@ test('shutdown clears timers and follows', async () => {
   runtime.shutdown();
   assert.equal(runtime.conversation('chat-1'), null);
   assert.ok(sessions.calls.length > 0);
+});
+
+// --- regressions: one turn, one card ---------------------------------------
+
+test('a second prompt gets its own progress card and does not inherit the first terminal state', async () => {
+  const { runtime, rest, sessions } = harness();
+  await runtime.handleInbound(inbound('/workspace bind D:/work'));
+  await runtime.handleInbound(inbound('first request', { messageId: 'om_first' }));
+  await tick();
+  sessions.emit('session-1', { type: 'thinking', content: 'first thought' });
+  sessions.emit('session-1', { type: 'result', done: true, content: 'answer one' });
+  await tick();
+
+  await runtime.handleInbound(inbound('second request', { messageId: 'om_second' }));
+  await tick();
+  const progress = rest.sent.filter((entry) => entry.kind === 'reply-card'
+    && JSON.stringify(entry.card).includes('本过程卡片') === false
+    && !JSON.stringify(entry.card).includes('answer one')
+    && (JSON.stringify(entry.card).includes('排队中') || JSON.stringify(entry.card).includes('进行中')));
+  assert.equal(progress.length, 2, 'each prompt creates its own living process card');
+  assert.notEqual(progress[0].id, progress[1].id, 'the two turns never share a card');
+  assert.match(JSON.stringify(progress[1].card), /排队中/, 'a queued prompt says it is waiting');
+
+  sessions.emit('session-1', { type: 'thinking', content: 'second thought' });
+  await tick();
+  const secondId = progress[1].id;
+  assert.ok(rest.sent.some((entry) => entry.kind === 'patch' && entry.messageId === secondId && /second thought/.test(JSON.stringify(entry.card))), 'the second turn card shows its own thinking');
+  const secondPatches = rest.sent.filter((entry) => entry.kind === 'patch' && entry.messageId === secondId);
+  assert.ok(secondPatches.some((entry) => /进行中/.test(JSON.stringify(entry.card))), 'turn/stream start moves queued to running');
+  assert.equal(secondPatches.some((entry) => /first thought/.test(JSON.stringify(entry.card))), false, 'no old content leaks in');
+
+  sessions.emit('session-1', { type: 'result', done: true, content: 'answer two' });
+  await tick();
+  const firstCardId = progress[0].id;
+  const finalFirst = rest.sent.filter((entry) => entry.kind === 'patch' && entry.messageId === firstCardId).at(-1);
+  assert.match(JSON.stringify(finalFirst.card), /已完成/);
+  assert.doesNotMatch(JSON.stringify(finalFirst.card), /second thought/, 'the old terminal card stays frozen');
+  const finalSecond = rest.sent.filter((entry) => entry.kind === 'patch' && entry.messageId === secondId).at(-1);
+  assert.match(JSON.stringify(finalSecond.card), /已完成/);
+  assert.match(JSON.stringify(finalSecond.card), /second thought/);
+  assert.match(JSON.stringify(rest.sent.filter((e) => e.kind === 'reply-card').at(-1)), /answer two/);
+});
+
+test('a closed follow stream releases its slot and closes the card instead of stranding the topic', async () => {
+  const { runtime, rest, sessions } = harness({ behaviour: { queueMaxDepth: 1 } });
+  await runtime.handleInbound(inbound('/workspace bind D:/work'));
+  assert.equal((await runtime.handleInbound(inbound('long task', { messageId: 'om_long' }))).handled, true);
+  await tick();
+  sessions.close('session-1', 'transport lost');
+  await tick();
+  const lastCard = [...rest.sent].reverse().find((entry) => entry.card !== undefined);
+  assert.match(JSON.stringify(lastCard.card), /失败|中断|已结束/);
+
+  const next = await runtime.handleInbound(inbound('next task', { messageId: 'om_next' }));
+  assert.equal(next.handled, true, 'the dead turn no longer fills queueMaxDepth');
+  assert.match(rest.texts().join('\n'), /会话流已结束/);
+});
+
+test('a failed terminal PATCH keeps the card dirty and retries to the completed state', async () => {
+  const { runtime, rest, sessions } = harness();
+  await runtime.handleInbound(inbound('/workspace bind D:/work'));
+  await runtime.handleInbound(inbound('go', { messageId: 'om_retry' }));
+  await tick();
+  const original = rest.updateCard;
+  let failures = 1;
+  rest.updateCard = async (messageId, card) => {
+    if (failures > 0) { failures -= 1; throw new Error('rate limited'); }
+    return original(messageId, card);
+  };
+  sessions.emit('session-1', { type: 'thinking', content: 'kept after failure' });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.ok(rest.sent.some((entry) => entry.kind === 'patch' && /kept after failure/.test(JSON.stringify(entry.card))), 'the failed update was retried');
+  sessions.emit('session-1', { type: 'result', done: true, content: 'done' });
+  await tick();
+  const lastPatch = rest.sent.filter((entry) => entry.kind === 'patch').at(-1);
+  assert.match(JSON.stringify(lastPatch.card), /已完成/);
+});
+
+test('a failed final answer is retried and a permanent failure is reported, never dropped silently', async () => {
+  const { runtime, rest, sessions } = harness();
+  await runtime.handleInbound(inbound('/workspace bind D:/work'));
+  await runtime.handleInbound(inbound('write a lot', { messageId: 'om_answer' }));
+  await tick();
+  rest.replyCard = async () => { throw new Error('cards down'); };
+  rest.sendCard = async () => { throw new Error('cards down'); };
+  sessions.emit('session-1', { type: 'result', done: true, content: 'A'.repeat(4500) });
+  await new Promise((resolve) => setTimeout(resolve, 650));
+  assert.ok(rest.texts().some((text) => /完整答复发送失败/.test(text)), 'partial delivery is announced');
+  const progress = [...rest.sent].reverse().find((entry) => entry.card !== undefined && /已完成/.test(JSON.stringify(entry.card)));
+  assert.ok(progress !== undefined, 'the progress card still reaches its honest terminal state');
+});
+
+test('a retryable sendInput failure releases dedup so Feishu redelivery is accepted', async () => {
+  const { runtime, sessions, rest } = harness();
+  await runtime.handleInbound(inbound('/workspace bind D:/work'));
+  const original = sessions.sendInput;
+  let failures = 1;
+  sessions.sendInput = async (...args) => {
+    if (failures > 0) { failures -= 1; throw new Error('host busy'); }
+    return original(...args);
+  };
+  const first = await runtime.handleInbound(inbound('retry me', { messageId: 'om_retry_prompt' }));
+  assert.equal(first.handled, false);
+  assert.equal(first.reason, 'error');
+  assert.equal(first.ack, 'retry', 'the transport is told to ask Feishu for redelivery');
+  assert.match(rest.texts().join('\n'), /处理失败/);
+
+  const delivered = await runtime.handleInbound(inbound('retry me', { messageId: 'om_retry_prompt' }));
+  assert.equal(delivered.handled, true, 'the failed attempt did not poison the message id');
+  assert.equal(delivered.kind, 'prompt');
+  assert.equal(sessions.calls.filter((call) => call.method === 'sendInput').length, 1, 'exactly one turn reached the host');
+});
+
+test('a retired follow stream cannot write old events or answers into the rebound session', async () => {
+  const { runtime, rest, sessions } = harness();
+  await runtime.handleInbound(inbound('/workspace bind D:/work'));
+  await runtime.handleInbound(inbound('old task', { messageId: 'om_old' }));
+  await tick();
+
+  await runtime.handleInbound(inbound('/bind D:/work', { messageId: 'om_rebind' }));
+  await runtime.handleInbound(inbound('new task', { messageId: 'om_new' }));
+  await tick();
+
+  // The old follow handle is still held by the fake host; after a rebind its late
+  // events must be ignored instead of filling the new session's card/answer buffer.
+  sessions.emit('session-1', { type: 'thinking', content: 'ghost from old session' });
+  sessions.emit('session-1', { type: 'result', done: true, content: 'ghost answer' });
+  await tick();
+  assert.equal(rest.sent.some((entry) => /ghost/.test(JSON.stringify(entry.card ?? {}))), false);
+
+  sessions.emit('session-2', { type: 'thinking', content: 'fresh work' });
+  sessions.emit('session-2', { type: 'result', done: true, content: 'fresh answer' });
+  await tick();
+  assert.match(JSON.stringify(rest.sent), /fresh answer/);
+  assert.equal(JSON.stringify(rest.sent).includes('ghost'), false);
+});
+
+test('durable turn numbers keep queued prompts separate and stale terminal events are ignored', async () => {
+  const { runtime, rest, sessions } = harness();
+  await runtime.handleInbound(inbound('/workspace bind D:/work'));
+  await runtime.handleInbound(inbound('prompt one', { messageId: 'om_turn_1' }));
+  await tick();
+  sessions.emit('session-1', { type: 'turn-start', turn: 1 });
+  sessions.emit('session-1', { type: 'thinking', content: 'work one' });
+  await tick();
+
+  // Second prompt is accepted into the queue while turn 1 is active.
+  await runtime.handleInbound(inbound('prompt two', { messageId: 'om_turn_2' }));
+  await tick();
+  assert.match(JSON.stringify(rest.sent.filter((entry) => entry.kind === 'reply-card').at(-1).card), /排队中/);
+  // A duplicate start for turn 1 must not wake the queued second prompt.
+  sessions.emit('session-1', { type: 'turn-start', turn: 1 });
+  await tick();
+  assert.match(JSON.stringify(rest.sent.filter((entry) => entry.kind === 'reply-card').at(-1).card), /排队中/);
+
+  sessions.emit('session-1', { type: 'result', done: true, turn: 1, content: 'answer one' });
+  await tick();
+  assert.match(JSON.stringify(rest.sent), /answer one/);
+  assert.doesNotMatch(JSON.stringify(rest.sent), /answer two/);
+
+  sessions.emit('session-1', { type: 'turn-start', turn: 2 });
+  sessions.emit('session-1', { type: 'thinking', content: 'work two' });
+  sessions.emit('session-1', { type: 'result', done: true, turn: 2, content: 'answer two' });
+  await tick();
+  assert.match(JSON.stringify(rest.sent), /answer two/);
+  const delivered = rest.sent.filter((entry) => /answer two/.test(JSON.stringify(entry.card ?? entry.text ?? '')));
+  assert.equal(delivered.length, 1);
+
+  // A duplicate terminal event carrying the closed turn id is consumed silently.
+  sessions.emit('session-1', { type: 'result', done: true, turn: 2, content: 'ghost duplicate' });
+  await tick();
+  assert.equal(rest.sent.filter((entry) => /ghost duplicate/.test(JSON.stringify(entry))).length, 0);
+
+  // turn 1 belongs to the first card, turn 2 to the second.
+  const created = rest.sent.filter((entry) => entry.kind === 'reply-card' && entry.id);
+  const processCards = created.filter((entry) => /排队中|进行中|已完成/.test(JSON.stringify(entry.card))
+    && JSON.stringify(entry.card).includes('body'));
+  assert.equal(processCards.length, 2);
+  const end1 = rest.sent.filter((entry) => entry.kind === 'patch' && entry.messageId === processCards[0].id).at(-1);
+  const end2 = rest.sent.filter((entry) => entry.kind === 'patch' && entry.messageId === processCards[1].id).at(-1);
+  assert.match(JSON.stringify(end1.card), /work one/);
+  assert.doesNotMatch(JSON.stringify(end1.card), /work two/);
+  assert.match(JSON.stringify(end2.card), /work two/);
+  assert.doesNotMatch(JSON.stringify(end2.card), /work one/);
 });

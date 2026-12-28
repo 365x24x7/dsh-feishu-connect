@@ -232,8 +232,90 @@ export function createInteractionBridge(options = {}) {
     return applied;
   }
 
-  /** id -> { kind, questionIds, chatId, rootId, cardMessageId, card, settle, timer, remind, abort } */
+  /**
+   * id -> { kind, questionIds, chatId, rootId, cards, settle, timer, remind, abort }
+   *
+   * `cards` is every interactive message this request has posted, oldest first:
+   * a multi-question batch posts one card per question AND a summary card. The
+   * single `cardMessageId` this used to keep pointed only at the newest card, so
+   * every earlier card stayed clickable forever. `cardMessageId` remains as a
+   * convenience alias for the newest card.
+   */
   const waiting = new Map();
+  const CARD_RETRY_ATTEMPTS = 3;
+  const CARD_RETRY_BASE_MS = 40;
+
+  function cardsOf(entry) {
+    if (!Array.isArray(entry.cards)) entry.cards = [];
+    return entry.cards;
+  }
+
+  function openCards(entry) {
+    return cardsOf(entry).filter((handle) => handle.settled !== true);
+  }
+
+  function delay(ms) {
+    return new Promise((resolve) => { setTimeout(resolve, ms); });
+  }
+
+  /**
+   * PATCH one card, retrying a refused/failed update a bounded number of times.
+   * The Feishu client only removes the buttons when this write lands, so it is
+   * never treated as optional decoration.
+   */
+  async function patchCard(handle, card, title) {
+    let lastError = null;
+    for (let attempt = 1; attempt <= CARD_RETRY_ATTEMPTS; attempt += 1) {
+      try {
+        await rest.updateCard(handle.messageId, card);
+        traceSink?.('card-settle', { messageId: handle.messageId, title, ok: true, attempt });
+        return true;
+      } catch (error) {
+        lastError = error;
+        traceSink?.('card-settle', {
+          messageId: handle.messageId, title, ok: false, attempt,
+          ...(attempt === CARD_RETRY_ATTEMPTS ? { error: String(error?.message ?? error) } : {}),
+        });
+        if (attempt < CARD_RETRY_ATTEMPTS) await delay(CARD_RETRY_BASE_MS * 2 ** (attempt - 1));
+      }
+    }
+    logger.warn?.('bridge: could not settle the answered card', {
+      messageId: handle.messageId, title, error: String(lastError?.message ?? lastError),
+    });
+    return false;
+  }
+
+  /** Register the message id Feishu returned for a freshly posted interactive card. */
+  function trackCard(entry, sent) {
+    const messageId = String(sent?.messageId ?? '');
+    if (messageId === '') return null;
+    const handle = { messageId, settled: false, queue: Promise.resolve() };
+    cardsOf(entry).push(handle);
+    entry.cardMessageId = messageId;
+    return handle;
+  }
+
+  function settleHandle(entry, handle, title, lines) {
+    if (handle === null || handle === undefined || handle.settled === true) return Promise.resolve(true);
+    // Claim it before yielding: two rapid clicks must not enqueue two PATCHes.
+    handle.settled = true;
+    const card = settledCard(title, lines);
+    const run = handle.queue.then(async () => {
+      const ok = await patchCard(handle, card, title);
+      if (!ok) {
+        // A permanently failed PATCH cannot remove the old buttons, but the outcome
+        // must still be readable and the failure diagnosable. Plain text is best effort.
+        try {
+          await sendTextTo(asTarget(entry), `${title}${lines.length === 0 ? '' : `：${lines.join(' ')}`}`);
+        } catch (error) {
+          logger.warn?.('bridge: fallback text after failed card settle also failed', { error: String(error?.message ?? error) });
+        }
+      }
+      return ok;
+    });
+    handle.queue = run.catch(() => {});
+    return run.catch(() => false);
+  }
 
   function forget(id) {
     const entry = waiting.get(id);
@@ -496,12 +578,25 @@ export function createInteractionBridge(options = {}) {
    * is the only way to make a stale click impossible on the platform side.
    */
   async function settleCard(entry, title, lines) {
-    if (entry === undefined || entry.cardMessageId === undefined || entry.cardMessageId === '') return;
-    try {
-      await rest.updateCard(entry.cardMessageId, settledCard(title, lines));
-    } catch (error) {
-      logger.warn?.('bridge: could not rewrite the answered card', { error: String(error?.message ?? error) });
-    }
+    if (entry === undefined || entry === null) return true;
+    entry.closed = true;
+    entry.closedTitle = title;
+    entry.closedLines = Array.isArray(lines) ? [...lines] : [];
+    const handles = openCards(entry);
+    if (handles.length === 0) return true;
+    const results = await Promise.all(handles.map((handle) => settleHandle(entry, handle, title, lines)));
+    return results.every((ok) => ok !== false);
+  }
+
+  /**
+   * Retire the cards of a step that has been superseded by the next question or
+   * summary. The request itself stays open; only those already-answered cards fold.
+   */
+  async function settlePreviousCards(entry, title, lines) {
+    const handles = openCards(entry);
+    if (handles.length === 0) return true;
+    const results = await Promise.all(handles.map((handle) => settleHandle(entry, handle, title, lines)));
+    return results.every((ok) => ok !== false);
   }
 
   /**
@@ -662,7 +757,7 @@ export function createInteractionBridge(options = {}) {
     } else {
       try {
         const sent = await sendCardTo(target, card);
-        entry.cardMessageId = sent?.messageId ?? '';
+        trackCard(entry, sent);
       } catch (error) {
         posted = false;
         logger.warn?.('bridge: approval card send failed', {
@@ -753,16 +848,19 @@ export function createInteractionBridge(options = {}) {
   async function showQuestion(batchId, where) {
     const entry = waiting.get(batchId);
     const target = asTarget(where);
-    const current = interactions.current();
-    if (entry === undefined || current === null) return;
-    const index = interactions.currentQuestionIndex();
+    const current = interactions.current(batchId);
+    if (entry === undefined || entry.closed === true || current === null) return;
+    const index = interactions.currentQuestionIndex(batchId);
     if (index < 0) return;
     const question = current.questions[index];
-    const options = interactions.questionButtons(index).map((option) => ({
+    const options = interactions.questionButtons(index, batchId).map((option) => ({
       label: option.label,
       description: option.description,
       callback: option.callback,
     }));
+    // A multi-question batch posts a fresh card for each question. Fold the card
+    // that was just answered before the next one can receive the same answer twice.
+    await settlePreviousCards(entry, '✅ 已作答', ['下一题见新消息。']);
 
     // A plan review is a yes/no decision carrying the whole plan, not a form question.
     // dsh-plan-mode sends it down this same waterfall with `intent.kind === 'plan-review'`
@@ -824,7 +922,18 @@ export function createInteractionBridge(options = {}) {
       });
       try {
         const sent = await sendCardTo(target, card);
-        entry.cardMessageId = sent?.messageId ?? '';
+        if (entry.closed === true) {
+          // The desktop (or a typed reply) answered while the card was in flight:
+          // never leave the just-posted buttons active for an already-finished request.
+          const handle = { messageId: String(sent?.messageId ?? ''), settled: false, queue: Promise.resolve() };
+          if (handle.messageId !== '') {
+            cardsOf(entry).push(handle);
+            entry.cardMessageId = handle.messageId;
+            await settleHandle(entry, handle, entry.closedTitle ?? '✅ 已处理', entry.closedLines ?? []);
+          }
+          return;
+        }
+        trackCard(entry, sent);
         if (planFile && entry.cardMessageId === '') {
           logger.warn?.('bridge: the plan file went out but its card did not; there are no buttons to answer with', { chatId: target.chatId });
         }
@@ -844,7 +953,7 @@ export function createInteractionBridge(options = {}) {
     });
     try {
       const sent = await sendCardTo(target, card);
-      entry.cardMessageId = sent?.messageId ?? '';
+      trackCard(entry, sent);
     } catch (error) {
       logger.warn?.('bridge: question card send failed', { chatId: target.chatId, error: String(error?.message ?? error) });
     }
@@ -853,24 +962,34 @@ export function createInteractionBridge(options = {}) {
   async function showSummary(batchId, where) {
     const target = asTarget(where);
     const entry = waiting.get(batchId);
-    const current = interactions.current();
-    if (current === null) return;
+    const current = interactions.current(batchId);
+    if (entry === undefined || entry.closed === true || current === null) return;
+    await settlePreviousCards(entry, '✅ 已作答', ['请确认并提交答案。']);
     const card = summaryCard({
-      rows: interactions.summary(),
+      rows: interactions.summary(batchId),
       controls: batchControls(batchId, current.questions.length),
     });
     try {
       const sent = await sendCardTo(target, card);
-      if (entry !== undefined) entry.cardMessageId = sent?.messageId ?? '';
+      if (entry.closed === true) {
+        const handle = { messageId: String(sent?.messageId ?? ''), settled: false, queue: Promise.resolve() };
+        if (handle.messageId !== '') {
+          cardsOf(entry).push(handle);
+          entry.cardMessageId = handle.messageId;
+          await settleHandle(entry, handle, entry.closedTitle ?? '✅ 已处理', entry.closedLines ?? []);
+        }
+        return;
+      }
+      trackCard(entry, sent);
     } catch (error) {
       logger.warn?.('bridge: summary card send failed', { chatId: target.chatId, error: String(error?.message ?? error) });
     }
   }
 
   /** Finish a batch: freeze the card, then resolve the seam promise with the answers. */
-  function completeBatch(batchId) {
+  async function completeBatch(batchId) {
     const entry = waiting.get(batchId);
-    const current = interactions.current();
+    const current = interactions.current(batchId);
     if (entry === undefined || current === null) return false;
     const answers = current.questions.map((question, index) => {
       const selected = current.answers[index] ?? [];
@@ -890,12 +1009,16 @@ export function createInteractionBridge(options = {}) {
     const gearNote = entry.gear !== null && entry.gear !== undefined
       ? (entry.gear.ok === true ? [`此后档位：${entry.gear.preset}。`] : [`档位切换失败：${entry.gear.error}（本次已批准）。`])
       : [];
-    void settleCard(entry, plan ? (entry.planRejected === true ? '📝 计划未批准' : '✅ 计划已批准') : '✅ 已提交',
+    // Mark the request closed before the first await so a late incoming question
+    // or summary cannot post another live card while the PATCHes are in flight.
+    const settlement = settleCard(entry, plan ? (entry.planRejected === true ? '📝 计划未批准' : '✅ 计划已批准') : '✅ 已提交',
       plan
         ? [entry.planRejected === true ? '反馈已交回模型，继续规划。' : '计划已批准，下一步开始执行。', ...gearNote]
         : [`已回答 ${answers.length} 题；完整答复随会话输出送达。`, ...gearNote]);
     entry.settle({ answers });
-    return true;
+    // Callers await the visible result before answering the click. The agent seam
+    // was already released above, so a slow Feishu PATCH never holds the turn.
+    return settlement;
   }
 
   async function onQuestions(request, next) {
@@ -1056,11 +1179,11 @@ export function createInteractionBridge(options = {}) {
         return { handled: true, kind: 'question', reason: control.action };
       }
       if (control.action === 'submit') {
-        if (!interactions.allAnswered()) {
+        if (!interactions.allAnswered(control.requestId)) {
           await showQuestion(control.requestId, entry);
           return { handled: true, kind: 'question', reason: 'not-every-question-answered' };
         }
-        completeBatch(control.requestId);
+        await completeBatch(control.requestId);
         return { handled: true, kind: 'question', reason: 'submitted' };
       }
       interactions.reAnswer(control.requestId, control.questionIndex);
@@ -1069,11 +1192,27 @@ export function createInteractionBridge(options = {}) {
     }
 
     if (action.callback.startsWith('askq:')) {
-      const current = interactions.current();
-      if (current === null) return { handled: true, kind: 'question', reason: 'expired' };
-      const entry = waiting.get(current.requestId);
-      if (entry === undefined) return { handled: true, kind: 'question', reason: 'expired' };
-      const index = interactions.currentQuestionIndex();
+      // Resolve the request this button belongs to from the callback itself. The
+      // newest pending question may belong to another chat or session.
+      let requestId = '';
+      const parts = action.callback.split(':');
+      if (parts.length === 5 && parts[1] === 'v2') {
+        try { requestId = Buffer.from(parts[2], 'base64url').toString('utf8'); } catch { requestId = ''; }
+      }
+      if (requestId === '') requestId = interactions.current()?.requestId ?? '';
+      const current = requestId === '' ? null : interactions.current(requestId);
+      const entry = requestId === '' ? undefined : waiting.get(requestId);
+      if (current === null || entry === undefined || entry.kind !== 'question') {
+        // A button from an older batch must be refused as a callback mismatch when
+        // another question is live (the callback grammar test pins that reason);
+        // with nothing pending it is simply expired.
+        const live = interactions.current();
+        if (live !== null && requestId !== '' && live.requestId !== requestId) {
+          return { handled: true, kind: 'question', reason: 'callback-mismatch' };
+        }
+        return { handled: true, kind: 'question', reason: 'expired' };
+      }
+      const index = interactions.currentQuestionIndex(requestId);
 
       // A plan-review card has MORE buttons than the host question has options
       // (approve / keep / two gears / two defers / deny): the callback's numeric tail
@@ -1109,7 +1248,7 @@ export function createInteractionBridge(options = {}) {
           entry.gear = gear;
         }
         if (button.feedback === true) entry.planRejected = true;
-        completeBatch(current.requestId);
+        await completeBatch(current.requestId);
         return {
           handled: true,
           kind: 'question',
@@ -1123,15 +1262,15 @@ export function createInteractionBridge(options = {}) {
         // Consumed, never treated as free text.
         return { handled: true, kind: 'question', reason: result.reason };
       }
-      if (interactions.needsConfirmation() && interactions.allAnswered()) {
+      if (interactions.needsConfirmation(requestId) && interactions.allAnswered(requestId)) {
         await showSummary(current.requestId, entry);
         return { handled: true, kind: 'question', reason: 'awaiting-confirmation' };
       }
-      if (interactions.needsConfirmation()) {
+      if (interactions.needsConfirmation(requestId)) {
         await showQuestion(current.requestId, entry);
         return { handled: true, kind: 'question', reason: 'next-question' };
       }
-      completeBatch(current.requestId);
+      await completeBatch(current.requestId);
       return { handled: true, kind: 'question', reason: 'submitted' };
     }
 
@@ -1194,25 +1333,25 @@ export function createInteractionBridge(options = {}) {
       settle(requestId, /本会话|这个会话/.test(text) ? DEFER_SESSION : DEFER_ONCE);
       return { handled: true, kind: 'question', reason: 'desktop' };
     }
-    const current = interactions.current();
-    if (current === null || current.requestId !== requestId) {
+    const current = interactions.current(requestId);
+    if (current === null) {
       return { handled: true, kind: 'question', display: '这批提问已经不在等待状态了。', reason: 'expired' };
     }
-    const index = interactions.currentQuestionIndex();
+    const index = interactions.currentQuestionIndex(requestId);
     if (index < 0) return { handled: false };
     const question = current.questions[index];
     const { answer, display } = parseQuestionAnswer(question, text);
     const applied = interactions.answerWithValue(requestId, index, answer);
     if (applied.accepted === false) return { handled: true, reason: applied.reason };
-    if (interactions.needsConfirmation() && interactions.allAnswered()) {
+    if (interactions.needsConfirmation(requestId) && interactions.allAnswered(requestId)) {
       await showSummary(requestId, entry);
       return { handled: true, kind: 'question', display, reason: 'awaiting-confirmation' };
     }
-    if (interactions.needsConfirmation()) {
+    if (interactions.needsConfirmation(requestId)) {
       await showQuestion(requestId, entry);
       return { handled: true, kind: 'question', display, reason: 'next-question' };
     }
-    completeBatch(requestId);
+    await completeBatch(requestId);
     void chatId;
     return { handled: true, kind: 'question', display, reason: 'submitted' };
   }
@@ -1335,11 +1474,13 @@ export function createInteractionBridge(options = {}) {
       // Anything else is not an approval answer; let the question path see it.
     }
 
-    const current = interactions.current();
+    // Pick the pending question that belongs to THIS chat/topic. Looking only at
+    // the newest globally registered request let another session's prompt hide it.
+    const questionChoice = pendingHere.find(([, entry]) => entry.kind === 'question');
+    if (questionChoice === undefined) return { handled: false };
+    const [requestId, entry] = questionChoice;
+    const current = interactions.current(requestId);
     if (current === null) return { handled: false };
-    const entry = waiting.get(current.requestId);
-    if (entry === undefined || entry.kind !== 'question') return { handled: false };
-    if (!mayAnswer(entry)) return { handled: false };
 
     if (DEFER_TEXT.test(trimmed)) {
       const sessionWide = /本会话|这个会话/.test(trimmed);
@@ -1349,9 +1490,9 @@ export function createInteractionBridge(options = {}) {
 
     // A plan review answered by words: 「批准/通过」 is the intent's approve label,
     // anything else is feedback the host will hand back to the model (Keep planning).
-    const planIntent = current.questions[interactions.currentQuestionIndex()]?.intent;
+    const planIntent = current.questions[interactions.currentQuestionIndex(requestId)]?.intent;
     if (planIntent !== null && planIntent !== undefined && String(planIntent.kind) === 'plan-review') {
-      const index2 = interactions.currentQuestionIndex();
+      const index2 = interactions.currentQuestionIndex(requestId);
       const planQuestion = current.questions[index2];
       const approveLabel = String(planIntent.approve ?? '');
       // Text gears for the plan card: DSH terms (「批准并完全权限」 / 「批准·工作区内修改」)
@@ -1365,7 +1506,7 @@ export function createInteractionBridge(options = {}) {
         const preset = /完全权限|全自动/.test(gearWords[1]) ? 'danger-full-access' : 'workspace-write';
         const gear = await applyGear(entry, preset);
         entry.gear = gear;
-        completeBatch(current.requestId);
+        await completeBatch(requestId);
         return { handled: true, kind: 'question', display: trimmed, reason: 'plan-approved', preset, gear };
       }
       if (/^(批准|通过|同意|approve|yes|y)$/i.test(trimmed) && approveLabel !== '') {
@@ -1373,7 +1514,7 @@ export function createInteractionBridge(options = {}) {
           id: planQuestion.id, selected: [approveLabel],
         });
         if (applied.accepted === false) return { handled: true, reason: applied.reason };
-        completeBatch(current.requestId);
+        await completeBatch(requestId);
         return { handled: true, kind: 'question', display: approveLabel, reason: 'plan-approved' };
       }
       // Any other words: Keep planning with the text as feedback (custom).
@@ -1384,26 +1525,26 @@ export function createInteractionBridge(options = {}) {
       });
       if (applied.accepted === false) return { handled: true, reason: applied.reason };
       entry.planRejected = true;
-      completeBatch(current.requestId);
+      await completeBatch(requestId);
       return { handled: true, kind: 'question', display: trimmed, reason: 'plan-feedback' };
     }
 
-    const index = interactions.currentQuestionIndex();
+    const index = interactions.currentQuestionIndex(requestId);
     if (index < 0) return { handled: false };
     const question = current.questions[index];
     const { answer, display } = parseQuestionAnswer(question, text);
     const applied = interactions.answerWithValue(current.requestId, index, answer);
     if (applied.accepted === false) return { handled: true, reason: applied.reason };
 
-    if (interactions.needsConfirmation() && interactions.allAnswered()) {
+    if (interactions.needsConfirmation(requestId) && interactions.allAnswered(requestId)) {
       await showSummary(current.requestId, entry);
       return { handled: true, kind: 'question', display, reason: 'awaiting-confirmation' };
     }
-    if (interactions.needsConfirmation()) {
+    if (interactions.needsConfirmation(requestId)) {
       await showQuestion(current.requestId, entry);
       return { handled: true, kind: 'question', display, reason: 'next-question' };
     }
-    completeBatch(current.requestId);
+    await completeBatch(requestId);
     return { handled: true, kind: 'question', display, reason: 'submitted' };
   }
 
@@ -1414,8 +1555,17 @@ export function createInteractionBridge(options = {}) {
 
   /** Forget everything, e.g. on shutdown. */
   function clear() {
-    for (const id of [...waiting.keys()]) forget(id);
+    const closing = [];
+    for (const [id, entry] of [...waiting.entries()]) {
+      // The cards outlive this bridge instance. Fold them before dropping the
+      // in-memory entries, and hand still-waiting requests back to the desktop so
+      // their handlers finish instead of hanging on an answer that can never arrive.
+      closing.push(settleCard(entry, '⚠️ 连接已重置', ['请在桌面重新处理，或稍后重新发送。']));
+      forget(id);
+      try { entry.settle?.(DEFER_ONCE); } catch { /* already settled */ }
+    }
     interactions.clear();
+    return Promise.allSettled(closing);
   }
 
   /**

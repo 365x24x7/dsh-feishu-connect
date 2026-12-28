@@ -149,3 +149,14 @@ test('a malformed frame becomes an error event instead of throwing', () => {
   assert.equal(events[0].type, EventType.Error);
   assert.match(events[0].error, /dsh follow frame/);
 });
+
+test('turn/start is surfaced and turn/end preserves the turn number for per-turn routing', () => {
+  const state = createFollowState();
+  const start = mapFollow({ type: 'event', event: { type: 'turn/start', data: { turn: 7 } } }, state);
+  assert.deepEqual(start.events, [{ type: 'turn-start', turn: 7 }]);
+  const end = mapFollow({ type: 'event', event: { type: 'turn/end', data: { turn: 7, reason: { kind: 'completed' } } } }, state);
+  assert.equal(end.events[0].type, EventType.Result);
+  assert.equal(end.events[0].turn, 7);
+  const top = mapFollow({ type: 'turn/start', turn: 8 }, createFollowState());
+  assert.deepEqual(top.events, [{ type: 'turn-start', turn: 8 }]);
+});

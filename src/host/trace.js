@@ -13,13 +13,17 @@
 
 import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 const MAX_BYTES = 64 * 1024;
 
 /** Where the trace lives. */
 export function tracePath(options = {}) {
-  return join(options.home ?? homedir(), '.cc-connect-v2', 'last-activation.log');
+  const override = typeof process !== 'undefined' ? process.env?.CC_CONNECT_V2_HOME : undefined;
+  const root = typeof override === 'string' && override.trim() !== ''
+    ? override.trim()
+    : join(options.home ?? homedir(), '.cc-connect-v2');
+  return join(root, 'last-activation.log');
 }
 
 /**
@@ -34,9 +38,14 @@ export function tracePath(options = {}) {
  * @param {string} [options.home]
  */
 export function trace(phase, fields = {}, options = {}) {
+  // The node test runner executes activations against fixture homes. They must not
+  // append to the user's real activation log (which drowned production evidence).
+  if (typeof process !== 'undefined' && (process.env?.NODE_TEST_CONTEXT !== undefined || process.env?.NODE_ENV === 'test')) {
+    return null;
+  }
   try {
     const file = tracePath(options);
-    mkdirSync(join(options.home ?? homedir(), '.cc-connect-v2'), { recursive: true, mode: 0o700 });
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     const detail = Object.entries(fields)
       .filter(([, value]) => value !== undefined && value !== null)
       .map(([key, value]) => `${key}=${String(value)}`)
@@ -54,7 +63,15 @@ export function trace(phase, fields = {}, options = {}) {
 function trim(file) {
   try {
     if (statSync(file).size <= MAX_BYTES) return;
-    writeFileSync(file, readFileSync(file, 'utf8').slice(-MAX_BYTES / 2), 'utf8');
+    const lines = readFileSync(file, 'utf8').split('\n');
+    let kept = '';
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      const candidate = kept === '' ? lines[index] : `${lines[index]}\n${kept}`;
+      if (Buffer.byteLength(candidate, 'utf8') > MAX_BYTES / 2) break;
+      kept = candidate;
+    }
+    // Never keep a half-written first line.
+    writeFileSync(file, kept === '' ? '' : `${kept}\n`, 'utf8');
   } catch {
     /* trimming is best effort */
   }

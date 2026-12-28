@@ -434,7 +434,10 @@ export function createRuntime(options = {}) {
         hasEvent: event?.payload?.event !== undefined,
       });
       if (type === 'im.message.receive_v1') {
-        void orchestrator.handleInbound(event.payload).then((result) => {
+        // Return the promise: ws.js acknowledges only after the prompt was accepted
+        // (or definitively consumed), and returns a retryable status on a transient
+        // failure so Feishu redelivers instead of the message vanishing.
+        return orchestrator.handleInbound(event.payload).then((result) => {
           // `error` travels with the record: a 00:27 「处理失败」 was traced only as
           // `kind=error`, and the chat-side text was the sole copy of the reason.
           traceHost('inbound', {
@@ -446,8 +449,11 @@ export function createRuntime(options = {}) {
             ...(typeof result?.rootId === 'string' && result.rootId !== '' ? { rootId: result.rootId } : {}),
             ...(result?.error === undefined ? {} : { error: String(result.error).slice(0, 200) }),
           });
-        }).catch((error) => traceHost('inbound-failed', { error: error?.message ?? error }));
-        return;
+          return result;
+        }).catch((error) => {
+          traceHost('inbound-failed', { error: error?.message ?? error });
+          throw error;
+        });
       }
       // A button click. Matched by prefix: the platform may qualify the type
       // (`card.action.trigger`), and nothing else on this channel is a card action.
@@ -526,10 +532,10 @@ export function createRuntime(options = {}) {
       try { desktopWatchDispose(); } catch { /* the context is gone with the reload */ }
       desktopWatchDispose = null;
     }
-    activeBridge?.clear();
+    await activeBridge?.clear();
     activeBridge = null;
     groupRouter = null;
-    orchestrator?.shutdown();
+    await orchestrator?.shutdown();
     orchestrator = null;
     try { longConnection?.stop(); } catch { /* already down */ }
     longConnection = null;
@@ -579,6 +585,9 @@ export function createRuntime(options = {}) {
         // seam is missing" — the failure that made v2 look completely dead.
         sessionSeam: liveSeam,
         cardCallbacks: cardCallbackSeen,
+        // Live turn cards and recent outbound failures: enough to tell a queued
+        // prompt from a dead follow stream or an answer Feishu refused.
+        runtime: orchestrator?.diagnostics?.() ?? null,
         v1Conflict: detectV1Conflict({
           appId: config?.feishu?.appId ?? '',
           home: options.home,

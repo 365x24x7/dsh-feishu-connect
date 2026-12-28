@@ -685,16 +685,17 @@ test('question: a batch asks every question, then requires the summary submit', 
     .map((element) => element.value.callback);
   const afterFirst = await bridge.handleCardAction({ action: { value: { callback: firstButtons[0] } } });
   assert.equal(afterFirst.reason, 'next-question');
-  assert.equal(rest.sent.length, 2, 'the second question is asked');
+  const cardsAfterFirst = rest.sent.filter((entry) => entry.kind === undefined && entry.card !== undefined);
+  assert.equal(cardsAfterFirst.length, 2, 'the second question is asked');
 
-  const secondButtons = rest.sent[1].card.elements
+  const secondButtons = cardsAfterFirst[1].card.elements
     .filter((element) => element.tag === 'action')
     .flatMap((element) => element.actions)
     .map((element) => element.value.callback);
   const afterSecond = await bridge.handleCardAction({ action: { value: { callback: secondButtons[0] } } });
   assert.equal(afterSecond.reason, 'awaiting-confirmation');
 
-  const summary = rest.sent.at(-1).card;
+  const summary = rest.sent.filter((entry) => entry.kind === undefined && entry.card !== undefined).at(-1).card;
   const controls = summary.elements
     .filter((element) => element.tag === 'action')
     .flatMap((element) => element.actions)
@@ -1232,4 +1233,88 @@ test('plan card: without a topic root the file still goes to the chat and still 
   assert.equal(rest.files[0].via, 'chat', 'no topic to thread into, so the file is posted to the chat');
   const card = rest.sent.find((entry) => entry.card !== undefined);
   assert.match(JSON.stringify(card.card), /计划全文见本话题里的附件/);
+});
+
+// --- regressions: every interactive card is retired -------------------------
+
+test('multi-question batch freezes the first card, the second card and the summary', async () => {
+  const { rest, bridge } = setup();
+  const pending = bridge.onQuestions({
+    agent: { session: { id: 'session-1' } },
+    wait: { callId: 'q-multi' },
+    questions: [
+      { id: 'q1', question: '第一题', options: [{ label: '1-A' }] },
+      { id: 'q2', question: '第二题', options: [{ label: '2-A' }] },
+    ],
+  }, desktopSilent);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const cardEntries = () => rest.sent.filter((entry) => entry.kind === undefined && entry.card !== undefined);
+  const buttonsOf = (entry) => entry.card.elements
+    .filter((element) => element.tag === 'action')
+    .flatMap((element) => element.actions)
+    .map((element) => element.value.callback);
+  const firstButtons = buttonsOf(cardEntries()[0]);
+  await bridge.handleCardAction({ action: { value: { callback: firstButtons[0] } } });
+  assert.equal(cardEntries().length, 2);
+  let patches = rest.sent.filter((entry) => entry.kind === 'patch');
+  assert.equal(patches.length, 1, 'the first question card is folded before asking the next');
+  assert.equal(patches[0].card.elements.some((element) => element.tag === 'action'), false);
+  assert.match(JSON.stringify(patches[0].card), /已作答/);
+
+  const secondButtons = buttonsOf(cardEntries()[1]);
+  await bridge.handleCardAction({ action: { value: { callback: secondButtons[0] } } });
+  patches = rest.sent.filter((entry) => entry.kind === 'patch');
+  assert.equal(patches.length, 2, 'the last question card folds when the summary appears');
+  assert.equal(patches[1].card.elements.some((element) => element.tag === 'action'), false);
+
+  const summary = cardEntries().at(-1);
+  const submit = buttonsOf(summary).find((callback) => callback.startsWith('ccbq:s:'));
+  await bridge.handleCardAction({ action: { value: { callback: submit } } });
+  patches = rest.sent.filter((entry) => entry.kind === 'patch');
+  assert.equal(patches.length, 3, 'submitting also folds the summary card');
+  assert.equal(patches[2].messageId, 'msg-5');
+  assert.match(JSON.stringify(patches[2].card), /已提交/);
+  assert.equal(patches.every((entry) => entry.card.elements.some((element) => element.tag === 'action') === false), true);
+  assert.deepEqual(await pending, { answers: [{ id: 'q1', selected: ['1-A'] }, { id: 'q2', selected: ['2-A'] }] });
+});
+
+test('a transient PATCH failure is retried before the click outcome is reported', async () => {
+  const { rest, bridge } = setup();
+  let failures = 1;
+  const original = rest.updateCard;
+  rest.updateCard = async (messageId, card) => {
+    if (failures > 0) { failures -= 1; throw new Error('temporarily unavailable'); }
+    return original(messageId, card);
+  };
+  const pending = bridge.onApproval(approvalRequest(), desktopSilent);
+  await new Promise((resolve) => setImmediate(resolve));
+  const allow = rest.sent[0].card.elements
+    .filter((element) => element.tag === 'action').flatMap((element) => element.actions)
+    .find((button) => /允许$/.test(button.text.content));
+  const outcome = await bridge.handleCardAction({ action: { value: { callback: allow.value.callback } } });
+  assert.equal(outcome.handled, true);
+  assert.equal(outcome.reason, 'allow');
+  assert.equal(await pending, 'allowed-once');
+  assert.equal(failures, 0, 'the failed update was actually attempted again');
+  const patch = rest.sent.find((entry) => entry.kind === 'patch');
+  assert.ok(patch, 'the answer is not reported until the result card was written');
+  assert.match(JSON.stringify(patch.card), /已允许/);
+  assert.doesNotMatch(JSON.stringify(patch.card), /ccap:/);
+});
+
+test('clearing the bridge folds outstanding cards and hands pending requests back to the desktop', async () => {
+  const { rest, bridge } = setup();
+  let resolveDesktop;
+  const desktop = new Promise((resolve) => { resolveDesktop = resolve; });
+  const pending = bridge.onApproval(approvalRequest(), () => desktop);
+  await new Promise((resolve) => setImmediate(resolve));
+  await bridge.clear();
+  assert.equal(bridge.pendingCount(), 0);
+  resolveDesktop('allowed-once');
+  assert.equal(await pending, 'allowed-once', 'the desktop answerer can finish the request');
+  const patch = rest.sent.find((entry) => entry.kind === 'patch');
+  assert.ok(patch, 'the old card is rewritten instead of staying clickable');
+  assert.match(JSON.stringify(patch.card), /连接已重置/);
+  assert.equal(patch.card.elements.some((element) => element.tag === 'action'), false);
 });

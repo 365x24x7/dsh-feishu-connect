@@ -23,6 +23,10 @@ export function createDeduplicator(options = {}) {
 
   // Map preserves insertion order, so the oldest key is always first.
   const seen = new Map();
+  // messageId → processing promise. A redelivery arriving while the first attempt
+  // is still creating a session joins that attempt instead of being dropped (the
+  // old accept-before-work dedup turned every transient failure into permanent loss).
+  const inflight = new Map();
 
   function prune(at) {
     for (const [id, timestamp] of seen) {
@@ -63,6 +67,44 @@ export function createDeduplicator(options = {}) {
     /** Remember-then-report: true only for the first sighting. */
     accept(id) {
       return this.mark(id);
+    },
+
+    /**
+     * Reserve an id for processing. `task` runs only for a genuinely new id.
+     * Returns `{state:'done'}` for a committed duplicate, `{state:'inflight', promise}`
+     * for a concurrent redelivery, or `{state:'new', promise}` for the owner.
+     * The task must call commit() on durable acceptance or release() on a retryable
+     * failure; otherwise a resolved task's id is released by `finally` here.
+     */
+    start(id, task) {
+      if (typeof id !== 'string' || id === '') {
+        return { state: 'new', promise: Promise.resolve().then(task) };
+      }
+      prune(now());
+      if (seen.has(id)) return { state: 'done' };
+      if (inflight.has(id)) return { state: 'inflight', promise: inflight.get(id) };
+      let promise;
+      promise = Promise.resolve().then(task).finally(() => {
+        if (inflight.get(id) === promise) inflight.delete(id);
+      });
+      inflight.set(id, promise);
+      return { state: 'new', promise };
+    },
+
+    /** Permanently accept an id after the prompt was accepted (or definitively handled). */
+    commit(id) {
+      inflight.delete(id);
+      return this.mark(id);
+    },
+
+    /** Drop the reservation after a retryable failure so redelivery can try again. */
+    release(id) {
+      return inflight.delete(id);
+    },
+
+    /** Number of requests currently being processed (diagnostics). */
+    get pending() {
+      return inflight.size;
     },
 
     /** Current entry count, for tests and diagnostics. */

@@ -125,3 +125,30 @@ test('connection state reports one truth for the status endpoint', () => {
   state.markDisconnected();
   assert.equal(state.connectedAt, null);
 });
+
+test('in-flight dedup joins a redelivery and releases the id after a retryable failure', async () => {
+  const dedup = createDeduplicator({ now: () => 1000 });
+  let release;
+  const first = dedup.start('om_retry', () => new Promise((resolve) => { release = resolve; }));
+  assert.equal(first.state, 'new');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(typeof release, 'function');
+  // A concurrent redelivery must share the work, not start a second turn.
+  const second = dedup.start('om_retry', () => { throw new Error('must not run twice'); });
+  assert.equal(second.state, 'inflight');
+  assert.equal(second.promise, first.promise);
+  assert.equal(dedup.pending, 1);
+
+  dedup.release('om_retry');
+  release({ ok: false });
+  await first.promise;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(dedup.isDuplicate('om_retry'), false, 'a failed attempt stays retryable');
+
+  const retry = dedup.start('om_retry', async () => ({ ok: true }));
+  assert.equal(retry.state, 'new');
+  await retry.promise;
+  dedup.commit('om_retry');
+  assert.equal(dedup.isDuplicate('om_retry'), true);
+  assert.equal(dedup.start('om_retry', () => { throw new Error('must not run'); }).state, 'done', 'accepted messages are never run twice');
+});

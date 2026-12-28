@@ -63,7 +63,7 @@ export function mapFollow(raw, state) {
     // learned the turn was over, so its concurrency counter only ever went up.
     case 'turn/start':
       resetStreamFlags(state);
-      return { events: [], snapshot: false };
+      return { events: [turnStartEvent(frame?.turn ?? frame?.data?.turn)], snapshot: false };
     case 'turn/end':
       // The follow frame may carry the payload directly or under `data`/`outcome`.
       return { events: mapTurnEnd(frame?.data ?? frame?.outcome ?? frame, state), snapshot: false };
@@ -84,10 +84,16 @@ export function mapFollow(raw, state) {
 export function mapTurnEnd(payload, state) {
   resetStreamFlags(state);
   const kind = reasonKind(payload);
+  const turn = Number.isFinite(payload?.turn) ? payload.turn : undefined;
   if (kind === 'error' || kind === 'failed') {
-    return [errorEvent(`dsh turn ended: ${kind}`, true)];
+    return [{ ...errorEvent(`dsh turn ended: ${kind}`, true), ...(turn === undefined ? {} : { turn }) }];
   }
-  return [{ type: EventType.Result, done: true }];
+  return [{ type: EventType.Result, done: true, ...(turn === undefined ? {} : { turn }) }];
+}
+
+/** The durable `turn/start` event names the turn that just became active. */
+function turnStartEvent(turn) {
+  return { type: 'turn-start', ...(Number.isFinite(turn) ? { turn } : {}) };
 }
 
 /**
@@ -197,6 +203,8 @@ export function mapDurableEvent(frame, state) {
     case 'turn/end':
       // `data` is already unwrapped here; the follow path unwraps its own frame.
       return mapTurnEnd(data, state);
+    case 'turn/start':
+      return [turnStartEvent(data?.turn)];
     default:
       return [];
   }

@@ -324,15 +324,27 @@ export function createRuntime(deps) {
       ? deps.display.streamPreviewIntervalMs
       : DEFAULT_FLUSH_MS);
 
-  /** chatId|topicId → {sessionId, card, cardMessageId, timer, pending} */
+  /**
+   * chatId|topicId → { sessionId, turns, ... }.
+   *
+   * `turns` is ordered by submission. Each user prompt owns a turn record with
+   * its own progress card, answer buffer, inbound reply target and timers; a new
+   * prompt never edits the previous turn's terminal card.
+   */
   const conversations = new Map();
+  const MAX_TURN_HISTORY = 20;
+  const MAX_CARD_RETRIES = 5;
+  const deliveryFailures = [];
+  let turnSequence = 0;
   const stats = { handled: 0, ignored: 0, failed: 0 };
+
+  function noteDeliveryFailure(kind, fields = {}) {
+    deliveryFailures.push({ at: now(), kind, ...fields });
+    if (deliveryFailures.length > 20) deliveryFailures.shift();
+  }
 
   /** openId → timestamps of recent messages, for the inbound rate limit. */
   const senders = new Map();
-  /** chatId|topicId → number of turns still running, for queue depth. */
-  const running = new Map();
-
   /** Sliding-window rate limit. Returns true when the message may proceed. */
   /** openId → timestamp of the last 「消息发送过快」 notice, so the notice cannot flood. */
   const limitedNoticedAt = new Map();
@@ -380,12 +392,10 @@ export function createRuntime(deps) {
     let entry = conversations.get(key);
     if (entry === undefined) {
       entry = {
-        chatId, topicId, sessionId: '', card: null, cardMessageId: '', timer: null, follow: null,
-        legacySent: 0, turnTimer: null, lastActivity: now(),
-        // Text accumulated for the current turn, sent as the answer when the turn ends.
-        turnText: '',
-        // When this turn started (the footer's elapsed time) and which folder it runs in.
-        turnStartedAt: 0,
+        chatId, topicId, sessionId: '', follow: null, lastActivity: now(),
+        turns: [],
+        lastInbound: null,
+        lastText: '',
         workspacePath: '',
       };
       conversations.set(key, entry);
@@ -519,17 +529,99 @@ export function createRuntime(deps) {
     return text;
   }
 
-  /** Cancel the conversation's live turn and settle its card. */
+  function liveTurns(entry) {
+    return (entry?.turns ?? []).filter((turn) => turn.state === 'queued' || turn.state === 'running');
+  }
+
+  function activeTurnCount(entry) {
+    return liveTurns(entry).length;
+  }
+
+  function sleep(ms) {
+    return new Promise((resolve) => { setTimeout(resolve, ms); });
+  }
+
+  /** Create a turn record. The card starts in 「排队中」 until DSH starts the turn. */
+  function newTurn(entry, inbound, sessionId) {
+    turnSequence += 1;
+    const card = deps.progress.create(sessionId, String(inbound?.text ?? '').slice(0, 60));
+    if (typeof deps.progress.queued === 'function') deps.progress.queued(card);
+    else { card.status = 'queued'; card.dirty = true; }
+    return {
+      seq: turnSequence,
+      inbound,
+      sessionId,
+      card,
+      cardMessageId: '',
+      legacySent: 0,
+      state: 'queued',
+      turnNo: null,
+      answerText: '',
+      lastText: '',
+      createdAt: now(),
+      startedAt: 0,
+      timer: null,
+      turnTimer: null,
+      flushing: null,
+      retryAttempt: 0,
+      canceling: false,
+      suppressPush: false,
+    };
+  }
+
+  function updateTurnState(entry, turn, state, stateEvent = null) {
+    if (turn.state === 'done') return;
+    turn.state = state;
+    if (state === 'running' && turn.startedAt === 0) turn.startedAt = now();
+    if (stateEvent !== null) deps.progress.apply(turn.card, stateEvent);
+  }
+
+  /** Cancel the conversation's live turn(s) and settle their cards. */
   async function cancelCurrentTurn(inbound) {
-    const entry = conversationFor(inbound.chatId, inbound.threadId || null);
+    const entry = conversationFor(inbound.chatId, conversationTopicFor(inbound) || null);
     if (entry.sessionId === '') {
       await reply(inbound, '没有可以取消的会话。');
       return;
     }
     await deps.sessions.cancelSession(entry.sessionId);
-    if (entry.card !== null) deps.progress.cancel(entry.card);
-    await flush(entry);
+    const active = liveTurns(entry).filter((turn) => turn.state === 'running');
+    // If the host has not reported a start yet, still release the pending turns:
+    // otherwise a cancel that races startup would leave the card and slot forever.
+    const targets = active.length > 0 ? active : liveTurns(entry);
+    for (const turn of targets) {
+      turn.canceling = true;
+      turn.state = 'done';
+      clearTurnTimers(turn);
+      deps.progress.cancel(turn.card);
+      await flushTurn(entry, turn, { force: true, manual: true });
+    }
     await reply(inbound, '已取消。');
+  }
+
+  /**
+   * Hand the conversation to a different session (or to no session).
+   *
+   * The old follow stream must stop before the new one starts: its callbacks keep
+   * a reference to this same entry, so an unfollowed old stream would otherwise
+   * write its events, answers and terminal states into the new session's cards.
+   */
+  async function retireConversation(entry, reason = 'session-changed') {
+    const oldSession = entry.sessionId;
+    const turns = liveTurns(entry);
+    for (const turn of turns) {
+      turn.canceling = true;
+      turn.state = 'done';
+      clearTurnTimers(turn);
+      deps.progress.cancel(turn.card);
+      await flushTurn(entry, turn, { force: true, manual: true });
+    }
+    if (oldSession !== '') {
+      try { deps.sessions.unfollowSession(oldSession); } catch (error) {
+        logger.warn?.(`cc-connect: unfollow during ${reason} failed: ${error?.message ?? error}`);
+      }
+    }
+    diag('session-retired', { sessionId: oldSession || undefined, reason, turns: turns.length });
+    entry.turns = [];
   }
 
   /**
@@ -541,9 +633,10 @@ export function createRuntime(deps) {
    * rather than invented. The workspace path IS shown: 「这个群对应哪个目录」 is the thing
    * people get confused about, and we know it exactly.
    */
-  function answerFooter(entry) {
+  function answerFooter(entry, turn) {
     if (policy.replyFooter !== true) return '';
-    const lines = [`⏱ ${formatElapsed(now() - (entry.turnStartedAt ?? now()), policy.language)}`];
+    const started = turn?.startedAt || turn?.createdAt || now();
+    const lines = [`⏱ ${formatElapsed(Math.max(0, now() - started), policy.language)}`];
     if (typeof policy.model === 'string' && policy.model !== '') lines.push(policy.model);
     if (typeof entry.workspacePath === 'string' && entry.workspacePath !== '') lines.push(entry.workspacePath);
     return lines.join('\n');
@@ -557,8 +650,8 @@ export function createRuntime(deps) {
    * progress card in the group timeline while the answers went into the topic — the two
    * halves of the same turn ended up in different places.
    */
-  async function sendCardRouted(entry, card) {
-    const inbound = entry.inbound;
+  async function sendCardRouted(entry, turn, card) {
+    const inbound = turn?.inbound;
     if (inbound === null || inbound === undefined) return deps.rest.sendCard(entry.chatId, card);
     if (inbound.messageId === '') return deps.rest.sendCard(entry.chatId, card);
 
@@ -576,60 +669,144 @@ export function createRuntime(deps) {
     return deps.rest.sendCard(entry.chatId, card);
   }
 
-  /** Push the card now, creating it the first time and patching afterwards. */
-  async function flush(entry) {
-    if (entry.card === null) return;
-
-    // `legacy` progress style: no card at all, one text line per new panel entry —
-    // v1's `progress_style = "legacy"` behaved this way and some people prefer it
-    // because the messages land in the timeline in order.
-    if (policy.progressStyle === 'legacy') {
-      await flushLegacy(entry);
-      return;
-    }
-
-    if (!deps.progress.takeDirty(entry.card)) return;
-    const card = deps.progress.render(entry.card);
-
-    try {
-      if (entry.cardMessageId === '') {
-        const sent = await sendCardRouted(entry, card);
-        entry.cardMessageId = sent.messageId;
-      } else {
-        await deps.rest.updateCard(entry.cardMessageId, card);
-      }
-    } catch (error) {
-      // A card push failing must not abort the turn.
-      logger.warn?.(`cc-connect: progress push failed: ${error?.message ?? error}`);
-    }
+  function clearTurnTimers(turn) {
+    if (turn.timer !== null) { clearTimeout(turn.timer); turn.timer = null; }
+    if (turn.turnTimer !== null) { clearTimeout(turn.turnTimer); turn.turnTimer = null; }
   }
 
-  /** Send whatever appeared since the last push as plain text. */
-  async function flushLegacy(entry) {
-    const card = entry.card;
+  function scheduleTurnFlush(entry, turn, delay = flushMs) {
+    if (turn.state === 'done' && turn.card.dirty !== true) return;
+    if (turn.timer !== null) return;
+    turn.timer = setTimeout(() => {
+      turn.timer = null;
+      void flushTurn(entry, turn).then((ok) => {
+        // A failed push re-arms itself through retryTurn; a successful one with
+        // newer state still pending schedules the ordinary coalesced flush.
+        if (ok !== false && turn.card.dirty === true && turn.timer === null) scheduleTurnFlush(entry, turn);
+      });
+    }, delay);
+    turn.timer.unref?.();
+  }
+
+  function retryTurn(entry, turn) {
+    if (turn.retryAttempt >= MAX_CARD_RETRIES) {
+      noteDeliveryFailure('card-retry-exhausted', {
+        sessionId: turn.sessionId, turn: turn.turnNo ?? undefined, messageId: turn.cardMessageId || undefined,
+      });
+      diag('card-flush-failed', {
+        sessionId: turn.sessionId, turn: turn.turnNo ?? undefined, kind: 'card',
+        attempts: turn.retryAttempt, messageId: turn.cardMessageId || undefined,
+      });
+      return;
+    }
+    const delay = Math.min(2_000, 100 * 2 ** Math.max(0, turn.retryAttempt - 1));
+    scheduleTurnFlush(entry, turn, delay);
+  }
+
+  /**
+   * Push one turn's card now, creating it the first time and patching afterwards.
+   *
+   * One turn never has two outbound writes in flight. `dirty` is restored when a
+   * write fails, so the next attempt still carries the state that was lost — the
+   * old code cleared it first and never retried.
+   */
+  async function flushTurn(entry, turn, options = {}) {
+    if (turn === undefined || turn === null || turn.card === null) return true;
+    if (turn.suppressPush === true) return true;
+
+    if (policy.progressStyle === 'legacy') {
+      if (turn.flushing !== null) return turn.flushing;
+      turn.flushing = flushLegacy(entry, turn).finally(() => { turn.flushing = null; });
+      return turn.flushing;
+    }
+
+    if (turn.flushing !== null) {
+      if (options.force === true || turn.card.dirty === true) {
+        return turn.flushing.then(() => flushTurn(entry, turn, options));
+      }
+      return turn.flushing;
+    }
+
+    const dirty = deps.progress.takeDirty(turn.card);
+    if (!dirty && options.force !== true) return true;
+    const card = deps.progress.render(turn.card);
+
+    turn.flushing = (async () => {
+      try {
+        if (turn.cardMessageId === '') {
+          const sent = await sendCardRouted(entry, turn, card);
+          const messageId = String(sent?.messageId ?? '');
+          if (messageId === '') throw new Error('card send returned no message id');
+          turn.cardMessageId = messageId;
+        } else {
+          await deps.rest.updateCard(turn.cardMessageId, card);
+        }
+        turn.retryAttempt = 0;
+        diag('card-flush', {
+          sessionId: turn.sessionId, turn: turn.turnNo ?? undefined,
+          messageId: turn.cardMessageId, ok: true, kind: 'progress',
+        });
+        return true;
+      } catch (error) {
+        // Keep the unsent state dirty; a later event or retry merges onto it.
+        turn.card.dirty = true;
+        turn.retryAttempt += 1;
+        diag('card-retry', {
+          sessionId: turn.sessionId, turn: turn.turnNo ?? undefined,
+          messageId: turn.cardMessageId || undefined, attempt: turn.retryAttempt,
+          ok: false, error: String(error?.message ?? error).slice(0, 160),
+        });
+        logger.warn?.(`cc-connect: progress push failed: ${error?.message ?? error}`);
+        return false;
+      }
+    })();
+    const run = turn.flushing;
+    turn.flushing = null;
+    // Mark in-flight while the promise is pending (the IIFE may settle synchronously
+    // on a fake transport, hence the explicit assignment through a holder).
+    const holder = run.then((ok) => {
+      if (turn.flushing === holder) turn.flushing = null;
+      if (ok === false && options.manual !== true) retryTurn(entry, turn);
+      else if (turn.card.dirty === true && turn.timer === null && turn.flushing === null) scheduleTurnFlush(entry, turn);
+      return ok;
+    });
+    turn.flushing = holder;
+    return holder;
+  }
+
+  /** Send whatever appeared since the last push as plain text (legacy style). */
+  async function flushLegacy(entry, turn) {
+    const card = turn.card;
     const lines = [];
-    for (let index = entry.legacySent; index < card.thinking.length; index += 1) {
+    for (let index = turn.legacySent; index < card.thinking.length; index += 1) {
       lines.push(`💭 ${card.thinking[index].text}`);
     }
-    for (let index = entry.legacySent; index < card.tools.length; index += 1) {
+    for (let index = turn.legacySent; index < card.tools.length; index += 1) {
       lines.push(`🔧 ${card.tools[index].name}`);
     }
-    for (let index = entry.legacySent; index < card.updates.length; index += 1) {
+    for (let index = turn.legacySent; index < card.updates.length; index += 1) {
       lines.push(card.updates[index].text);
     }
-    entry.legacySent = Math.max(card.thinking.length, card.tools.length, card.updates.length);
-    entry.card.dirty = false;
-    if (lines.length === 0) return;
+    const sent = Math.max(card.thinking.length, card.tools.length, card.updates.length);
+    card.dirty = false;
+    if (lines.length === 0) return true;
     try {
       await deps.rest.sendText(entry.chatId, lines.join('\n'));
+      turn.legacySent = sent;
+      return true;
     } catch (error) {
+      // Restore both the cursor and the dirty flag so a retry does not lose lines.
+      card.dirty = true;
+      turn.retryAttempt += 1;
       logger.warn?.(`cc-connect: progress push failed: ${error?.message ?? error}`);
+      retryTurn(entry, turn);
+      return false;
     }
   }
 
   /** In-app urgent reminder, best effort: a missing permission must not fail the send. */
-  async function maybeUrgent(entry, messageId) {
-    const recipient = entry.inbound?.openId;
+  async function maybeUrgent(entry, turn, messageId) {
+    const recipient = turn?.inbound?.openId;
     if (!recipient) return;
     try {
       await deps.rest.urgent(messageId, recipient);
@@ -639,15 +816,11 @@ export function createRuntime(deps) {
   }
 
   function scheduleFlush(entry) {
+    // Kept for call sites that only hold the conversation; flush its live turns.
     // Stream preview off means "do not push while the turn runs"; the final flush at
     // completion still happens, so nothing is lost.
     if (!policy.streamPreview) return;
-    if (entry.timer !== null) return;
-    entry.timer = setTimeout(() => {
-      entry.timer = null;
-      void flush(entry);
-    }, flushMs);
-    entry.timer.unref?.();
+    for (const turn of liveTurns(entry)) scheduleTurnFlush(entry, turn);
   }
 
   /**
@@ -756,14 +929,9 @@ export function createRuntime(deps) {
         deps.routing.addSession(workspaceId, directory, result.id);
         deps.routing.bindSession(inbound.chatId, topicId, result.id);
         const entry = conversationFor(inbound.chatId, topicId);
-        // Drop any follow stream for the session we are leaving behind.
-        if (entry.sessionId !== '' && entry.sessionId !== result.id) {
-          deps.sessions.unfollowSession(entry.sessionId);
-        }
+        // Close out everything belonging to the session we are leaving behind.
+        if (entry.sessionId !== '' && entry.sessionId !== result.id) await retireConversation(entry, 'switch');
         entry.sessionId = result.id;
-        entry.card = null;
-        entry.cardMessageId = '';
-        entry.legacySent = 0;
         await reply(inbound, `已切换到 ${chosen !== null && chosen.title !== '' ? chosen.title : result.id}。`);
         return;
       }
@@ -839,10 +1007,8 @@ export function createRuntime(deps) {
         // the user just walked away from.
         if (previous !== null) deps.groupRouter?.forgetWorkspace?.(previous.workspaceId);
         const entry = conversationFor(inbound.chatId, inbound.threadId || null);
-        if (entry.sessionId !== '') deps.sessions.unfollowSession(entry.sessionId);
+        await retireConversation(entry, 'unbind');
         entry.sessionId = '';
-        entry.card = null;
-        entry.cardMessageId = '';
         await reply(inbound, '已解除本群的工作区绑定。重新发 /bind 可以绑到别的目录。');
         return;
       }
@@ -909,6 +1075,7 @@ export function createRuntime(deps) {
           deps.stateStore?.scheduleSave?.();
         }
         const entry = conversationFor(inbound.chatId, topicId);
+        await retireConversation(entry, 'bind');
         entry.sessionId = '';
         await reply(inbound, `已绑定工作区 ${path}。下一条消息会在其中新建会话。`);
         return;
@@ -1373,10 +1540,8 @@ export function createRuntime(deps) {
       case 'new': {
         const topicId = conversationTopicFor(inbound) || null;
         const entry = conversationFor(inbound.chatId, topicId);
-        deps.sessions.unfollowSession(entry.sessionId);
+        await retireConversation(entry, 'new');
         entry.sessionId = '';
-        entry.card = null;
-        entry.cardMessageId = '';
         // The next message must not reuse the session we just left via the persisted
         // binding or the desktop topic's owner either.
         deps.routing.clearSession?.(inbound.chatId, topicId);
@@ -1424,27 +1589,32 @@ export function createRuntime(deps) {
     }
   }
 
-  /** Cancel a turn that outlives `maxTurnTimeMins`, then say so. */
-  function startTurnTimer(entry, sessionId) {
-    if (entry.turnTimer !== null) {
-      clearTimeout(entry.turnTimer);
-      entry.turnTimer = null;
+  /** Cancel a turn that outlives `maxTurnTimeMins`, then release its card and slot. */
+  function startTurnTimer(entry, turn) {
+    if (turn.turnTimer !== null) {
+      clearTimeout(turn.turnTimer);
+      turn.turnTimer = null;
     }
     if (!(policy.maxTurnTimeMins > 0)) return;
-    entry.turnTimer = setTimeout(() => {
-      entry.turnTimer = null;
+    turn.turnTimer = setTimeout(() => {
+      turn.turnTimer = null;
       void (async () => {
         try {
-          await deps.sessions.cancelSession(sessionId);
-          if (entry.card !== null) deps.progress.cancel(entry.card);
-          await flush(entry);
-          await reply(entry.inbound, `⏱ 超过 ${policy.maxTurnTimeMins} 分钟上限，已取消本轮。`);
+          if (turn.state === 'done') return;
+          await deps.sessions.cancelSession(turn.sessionId);
+          if (turn.state === 'done') return;
+          turn.canceling = true;
+          turn.state = 'done';
+          clearTurnTimers(turn);
+          deps.progress.cancel(turn.card);
+          await flushTurn(entry, turn, { force: true, manual: true });
+          await reply(turn.inbound, `⏱ 超过 ${policy.maxTurnTimeMins} 分钟上限，已取消本轮。`);
         } catch (error) {
           logger.warn?.(`cc-connect: turn timeout handling failed: ${error?.message ?? error}`);
         }
       })();
     }, policy.maxTurnTimeMins * 60_000);
-    entry.turnTimer.unref?.();
+    turn.turnTimer.unref?.();
   }
 
   /** Drop conversations that have been idle past `idleTimeoutMins`. */
@@ -1454,10 +1624,8 @@ export function createRuntime(deps) {
     for (const [key, entry] of conversations) {
       if (entry.lastActivity > cutoff) continue;
       deps.sessions.unfollowSession(entry.sessionId);
-      if (entry.timer !== null) clearTimeout(entry.timer);
-      if (entry.turnTimer !== null) clearTimeout(entry.turnTimer);
+      for (const turn of entry.turns ?? []) clearTurnTimers(turn);
       conversations.delete(key);
-      running.delete(key);
     }
   }
 
@@ -1523,6 +1691,124 @@ export function createRuntime(deps) {
     return { topicId, kind: 'topic-new', binding: fallback, sessionId: '' };
   }
 
+  /**
+   * Turn lifecycle routing for one followed session.
+   *
+   * Durable `turn/start` carries `{turn: number}`. Queued Feishu prompts claim the
+   * oldest waiting turn; until a start arrives the first live event also claims it
+   * (older hosts/tests emit stream events without a preceding start). Events are
+   * applied only to that turn's card and answer buffer.
+   */
+  function markTurnRunning(turn, turnNo) {
+    if (turn.state === 'queued') {
+      turn.state = 'running';
+      if (turn.startedAt === 0) turn.startedAt = now();
+      if (Number.isFinite(turnNo)) turn.turnNo = turnNo;
+      if (typeof deps.progress.resume === 'function') deps.progress.resume(turn.card);
+      else { turn.card.status = 'running'; turn.card.dirty = true; }
+    } else if (Number.isFinite(turnNo) && turn.turnNo === null) {
+      turn.turnNo = turnNo;
+    }
+  }
+
+  function claimStartedTurn(entry, sessionId, turnNo) {
+    const live = liveTurns(entry).filter((turn) => turn.sessionId === sessionId);
+    if (Number.isFinite(turnNo)) {
+      const exact = live.find((turn) => turn.turnNo === turnNo);
+      if (exact !== undefined) return exact;
+      // A late/duplicate start for a turn we already closed must never claim the
+      // next queued prompt (turn numbers only increase inside one session).
+      if ((entry.turns ?? []).some((turn) => turn.sessionId === sessionId
+        && turn.state === 'done' && turn.turnNo === turnNo)) return null;
+      const unbound = live.find((turn) => turn.state === 'running' && turn.turnNo === null);
+      if (unbound !== undefined) { markTurnRunning(unbound, turnNo); return unbound; }
+    }
+    const next = live.find((turn) => turn.state === 'queued');
+    if (next !== undefined) { markTurnRunning(next, turnNo); return next; }
+    // A duplicate/unknown start for a turn we do not own (desktop follow-up).
+    return null;
+  }
+
+  function activeTurnForEvent(entry, sessionId, event) {
+    const live = liveTurns(entry).filter((turn) => turn.sessionId === sessionId);
+    const no = Number.isFinite(event?.turn) ? event.turn : null;
+    if (no !== null) {
+      const exact = live.find((turn) => turn.turnNo === no);
+      if (exact !== undefined) return exact;
+      // First live events may precede the durable start, leaving one running turn
+      // not yet numbered. Anything else with an explicit turn number is stale or
+      // belongs to a turn we do not own; never apply it to a queued newer prompt.
+      const unbound = live.find((turn) => turn.state === 'running' && turn.turnNo === null);
+      if (unbound !== undefined) { unbound.turnNo = no; return unbound; }
+      return null;
+    }
+    const running = live.find((turn) => turn.state === 'running');
+    if (running !== undefined) {
+      return running;
+    }
+    const next = live.find((turn) => turn.state === 'queued');
+    if (next !== undefined) {
+      markTurnRunning(next, no ?? undefined);
+      return next;
+    }
+    return null;
+  }
+
+  function handleSessionEvent(entry, sessionId, event) {
+    if (event?.type === 'turn-start') {
+      const started = claimStartedTurn(entry, sessionId, event.turn);
+      if (started !== null && policy.streamPreview) scheduleTurnFlush(entry, started);
+      return;
+    }
+    const turn = activeTurnForEvent(entry, sessionId, event);
+    if (turn === null) {
+      // A duplicate terminal event after our last turn already finished. Keep the
+      // v1-compatible completion reminder for callers that emit a bare Result;
+      // with a turn number it is an ordinary duplicate and is ignored.
+      if (!Number.isFinite(event?.turn) && event?.type === EventType.Result && (entry.turns ?? []).length > 0) {
+        void noticeOrphanCompletion(entry, event);
+      }
+      return;
+    }
+    const spoken = typeof event.content === 'string' ? event.content
+      : typeof event.text === 'string' ? event.text : '';
+    if (spoken.trim() !== '') {
+      if (event.type === EventType.Result || event.type === EventType.Text) {
+        turn.lastText = spoken;
+        entry.lastText = spoken;
+      }
+    }
+    if (event.type === EventType.Todo && Array.isArray(event.todos) && event.todos.length > 0) {
+      if (latestTodos.size >= EXTERNAL_TEXT_LIMIT) latestTodos.clear();
+      latestTodos.set(sessionId, event.todos);
+    }
+    if (event.type === EventType.Text || event.type === EventType.Result) {
+      turn.answerText += spoken;
+    }
+    const changed = deps.progress.apply(turn.card, event);
+    // Stream preview off suppresses every intermediate push, including the
+    // 「排队中 → 进行中」 header. The terminal flush still happens in finalizeTurn.
+    if (changed && policy.streamPreview) scheduleTurnFlush(entry, turn);
+    if (event.type === EventType.Result || event.type === EventType.Error) {
+      void finalizeTurn(entry, turn, event);
+    }
+  }
+
+  function handleSessionError(entry, sessionId, error) {
+    const turn = activeTurnForEvent(entry, sessionId, { type: EventType.Error });
+    if (turn === null) return;
+    deps.progress.apply(turn.card, { type: EventType.Error, error: error?.message ?? String(error) });
+    void finalizeTurn(entry, turn, { type: EventType.Error, error: error?.message ?? String(error) }, { forceNotice: true });
+  }
+
+  function handleSessionClose(entry, sessionId, reason) {
+    for (const turn of liveTurns(entry).filter((item) => item.sessionId === sessionId)) {
+      const message = `会话流已结束（${reason || 'closed'}）`;
+      deps.progress.apply(turn.card, { type: EventType.Error, error: message });
+      void finalizeTurn(entry, turn, { type: EventType.Error, error: message }, { forceNotice: true });
+    }
+  }
+
   /** Create or reuse the session for this conversation and start following it. */
   async function ensureSession(inbound, entry, binding, resolvedSessionId = '') {
     // An id resolved from durable state is as real as one already in memory. Only
@@ -1568,45 +1854,25 @@ export function createRuntime(deps) {
       entry.sessionId = sessionId;
     }
 
-    entry.card = deps.progress.create(sessionId, inbound.text.slice(0, 60));
-    entry.cardMessageId = '';
-    entry.legacySent = 0;
-    entry.inbound = inbound;
-    // The answer footer needs the turn's clock and folder; take them here, where both are
-    // known, rather than guessing later.
-    entry.turnStartedAt = now();
+    // The answer footer needs the folder; the turn's clock lives on each turn.
     entry.workspacePath = deps.routing.workspaces().find((item) => item.id === binding.workspaceId)?.path ?? '';
 
     await deps.sessions.followSession(sessionId, {
       onEvent: (event) => {
-        // Remember the last text worth quoting in the completion notice: the final
-        // answer when there is one, otherwise the most recent paragraph. v1 sent a
-        // fixed sentence, which forced the user to open the desktop to learn anything.
-        const spoken = typeof event.content === 'string' ? event.content
-          : typeof event.text === 'string' ? event.text : '';
-        if (spoken.trim() !== '' && (event.type === EventType.Result || event.type === EventType.Text)) {
-          entry.lastText = spoken;
-        }
-        if (event.type === EventType.Todo && Array.isArray(event.todos) && event.todos.length > 0) {
-          if (latestTodos.size >= EXTERNAL_TEXT_LIMIT) latestTodos.clear();
-          latestTodos.set(sessionId, event.todos);
-        }
-        // The whole turn's text, so the final answer can go out as its own message the way
-        // v1 did (`fullResponse`). `lastText` is only the newest paragraph, for the notice.
-        if (event.type === EventType.Text || event.type === EventType.Result) {
-          entry.turnText = (entry.turnText ?? '') + spoken;
-        }
-        const changed = deps.progress.apply(entry.card, event);
-        if (changed) scheduleFlush(entry);
-        if (event.type === EventType.Result || event.type === EventType.Error) {
-          void finalize(entry, event);
-        }
+        // An old follow stream retired by /new, /switch or a rebind must never write
+        // into the conversation's new turns.
+        if (entry.sessionId !== sessionId) return;
+        handleSessionEvent(entry, sessionId, event);
       },
       onError: (error) => {
-        deps.progress.apply(entry.card, { type: EventType.Error, error: error.message });
-        void finalize(entry, { type: EventType.Error, error: error.message });
+        if (entry.sessionId !== sessionId) return;
+        handleSessionError(entry, sessionId, error);
       },
-      onClose: () => { void flush(entry); },
+      onClose: (reason) => {
+        if (entry.sessionId !== sessionId) return;
+        diag('stream-closed', { sessionId, reason: String(reason ?? ''), ours: true });
+        handleSessionClose(entry, sessionId, reason);
+      },
     });
     return sessionId;
   }
@@ -1622,88 +1888,131 @@ export function createRuntime(deps) {
    * actual answer, which is what 「输出的模式和 v1 完全不一样」 was about.
    *
    */
-  async function finalize(entry, event) {
-    if (entry.turnTimer !== null) {
-      clearTimeout(entry.turnTimer);
-      entry.turnTimer = null;
-    }
-    const key = keyFor(entry.chatId, entry.topicId);
-    const inFlight = running.get(key) ?? 0;
-    if (inFlight > 0) running.set(key, inFlight - 1);
+  async function finalizeTurn(entry, turn, event, options = {}) {
+    if (turn === undefined || turn === null || turn.state === 'done') return;
+    // Claim the terminal transition synchronously; a duplicate Result/Error or a
+    // stream close racing the final event must not deliver the answer twice.
+    turn.state = 'done';
+    clearTurnTimers(turn);
     entry.lastActivity = now();
+    entry.lastInbound = turn.inbound;
+    // Each turn owns its last paragraph. Falling back to the conversation's
+    // previous one made a silent new turn quote an older answer in its notice.
+    entry.lastText = turn.lastText;
 
-    // The turn's own text, before anything resets it.
-    const answer = (entry.turnText ?? '').trim();
-    entry.turnText = '';
+    const answer = turn.answerText.trim();
+    turn.answerText = '';
 
-    await flush(entry);
-
-    // Urgent belongs here, not at card creation: the card is born "running", so the
-    // interesting moment is the transition to a terminal state. Best effort — a
-    // missing urgent permission must never fail the turn.
-    if (policy.urgent && entry.cardMessageId !== '' && event.type !== undefined) {
-      await maybeUrgent(entry, entry.cardMessageId);
+    // The terminal card goes out before the answer. flushTurn retries a failed
+    // write and restores dirty, so a transient Feishu error cannot lose the final
+    // state (the old code swallowed it after clearing dirty).
+    let cardOk = await flushTurn(entry, turn, { force: true, manual: true });
+    for (let attempt = 0; cardOk === false && attempt < 3; attempt += 1) {
+      await sleep(80 * 2 ** attempt);
+      cardOk = await flushTurn(entry, turn, { force: true, manual: true });
+    }
+    if (cardOk === false) {
+      noteDeliveryFailure('card-final-failed', {
+        sessionId: turn.sessionId, turn: turn.turnNo ?? undefined, messageId: turn.cardMessageId || undefined,
+      });
+      diag('card-final-failed', {
+        sessionId: turn.sessionId, turn: turn.turnNo ?? undefined,
+        messageId: turn.cardMessageId || undefined,
+      });
     }
 
-    // --- the answer ---
+    if (policy.urgent && turn.cardMessageId !== '' && event?.type !== undefined) {
+      await maybeUrgent(entry, turn, turn.cardMessageId);
+    }
+
+    let delivered = true;
     if (answer !== '') {
       const chunks = splitMessage(answer);
-      // v1 appended the status footer to the LAST chunk only, and sent that chunk as a
-      // card so the answer and its metadata read as one message.
-      const footer = answerFooter(entry);
+      const footer = answerFooter(entry, turn);
       let last = null;
       for (let index = 0; index < chunks.length; index += 1) {
         const isLast = index === chunks.length - 1;
-        try {
-          const card = isLast ? answerCard(chunks[index], footer) : null;
-          last = card === null
-            ? await reply(entry.inbound, chunks[index])
-            : await sendCardRouted(entry, card);
-        } catch (error) {
-          logger.warn?.(`cc-connect: answer delivery failed: ${error?.message ?? error}`);
-          last = null;
+        let sent = null;
+        let failure = null;
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+          try {
+            const card = isLast ? answerCard(chunks[index], footer) : null;
+            sent = card === null
+              ? await reply(turn.inbound, chunks[index])
+              : await sendCardRouted(entry, turn, card);
+            failure = null;
+            break;
+          } catch (error) {
+            failure = error;
+            if (attempt < 3) await sleep(80 * 2 ** (attempt - 1));
+          }
+        }
+        if (failure !== null) {
+          delivered = false;
+          noteDeliveryFailure('answer-delivery-failed', {
+            sessionId: turn.sessionId, turn: turn.turnNo ?? undefined, chunk: index + 1, total: chunks.length,
+            error: String(failure?.message ?? failure).slice(0, 160),
+          });
+          logger.warn?.(`cc-connect: answer delivery failed: ${failure?.message ?? failure}`);
+          diag('answer-delivery-failed', {
+            sessionId: turn.sessionId, turn: turn.turnNo ?? undefined,
+            chunk: index + 1, total: chunks.length, error: String(failure?.message ?? failure).slice(0, 160),
+          });
+          // Never stop silently: the reader must know the response above is partial.
+          try {
+            await reply(turn.inbound, `⚠️ 完整答复发送失败（第 ${index + 1}/${chunks.length} 段），请回桌面查看。`);
+          } catch { /* the original failure is already logged */ }
           break;
         }
+        last = sent;
       }
-      // v1 escalated the answer itself when urgent was on: that is the message the user
-      // is actually waiting for.
-      if (policy.urgent && last?.messageId) await maybeUrgent(entry, last.messageId);
+      if (policy.urgent && delivered && last?.messageId) await maybeUrgent(entry, turn, last.messageId);
+      entry.lastText = turn.lastText;
     }
 
-    if (deps.notifyOnComplete !== true) return;
-    // With an answer already delivered the notice would only repeat it. v1 behaved the
-    // same way: the notice existed to announce a turn that produced no message of its
-    // own (a silent job, or one that ended in an error).
-    if (answer !== '') return;
+    // With an answer already delivered the notice would only repeat it.
+    if (deps.notifyOnComplete !== true && options.forceNotice !== true) return;
+    if (delivered && answer !== '' && event?.type !== EventType.Error && options.forceNotice !== true) return;
 
-    // Per-session throttle. A DSH turn can settle several times in a row (a background
-    // command finishing, a retry), and three 「已完成」 in twenty seconds trains the user
-    // to ignore the notice. The *work* is never throttled — only the notification.
+    // Per-session throttle. Duplicate settles are not news.
     const throttleMs = Number.isFinite(deps.completionThrottleMs)
       ? deps.completionThrottleMs
       : policy.completionThrottleSeconds * 1000;
-    // A missing entry means 「never announced」, not 「announced at epoch 0」: a clock that
-    // starts at 0 (which is what an injected test clock does) must still get the first
-    // notice through.
-    const previousAt = completionNotifiedAt.has(entry.sessionId) ? completionNotifiedAt.get(entry.sessionId) : -Infinity;
+    const previousAt = completionNotifiedAt.has(turn.sessionId) ? completionNotifiedAt.get(turn.sessionId) : -Infinity;
     if (now() - previousAt < throttleMs) {
-      logger.info?.(`cc-connect: completion notice throttled for ${entry.sessionId}`);
+      logger.info?.(`cc-connect: completion notice throttled for ${turn.sessionId}`);
       return;
     }
-    completionNotifiedAt.set(entry.sessionId, now());
+    completionNotifiedAt.set(turn.sessionId, now());
 
-    // Deliberately NOT gated on quiet hours: v1's completion notice bypassed the quiet
-    // gate, and suppressing here would leave a job that runs at night permanently
-    // silent about its outcome.
     try {
-      const sent = await reply(entry.inbound, completionNotice(event, entry.lastText, 400));
-      // v1 let the completion notice be urgent; that is the one moment a buzz is
-      // wanted, because the user is waiting on the result.
+      const sent = await reply(turn.inbound, completionNotice(event, turn.lastText, 400));
       if (deps.behaviour?.urgent === true && sent?.messageId) {
-        await maybeUrgent(entry, sent.messageId);
+        await maybeUrgent(entry, turn, sent.messageId);
       }
     } catch (error) {
       logger.warn?.(`cc-connect: completion notice failed: ${error?.message ?? error}`);
+    }
+  }
+
+  /**
+   * A bare duplicate Result (no turn id) after the conversation's last turn has
+   * already closed historically produced a completion reminder. Keep that notice
+   * path, throttled, without touching any card or counting another turn.
+   */
+  async function noticeOrphanCompletion(entry, event) {
+    if (deps.notifyOnComplete !== true) return;
+    if (entry.sessionId === '' || entry.lastInbound === null) return;
+    const throttleMs = Number.isFinite(deps.completionThrottleMs)
+      ? deps.completionThrottleMs
+      : policy.completionThrottleSeconds * 1000;
+    const previousAt = completionNotifiedAt.has(entry.sessionId) ? completionNotifiedAt.get(entry.sessionId) : -Infinity;
+    if (now() - previousAt < throttleMs) return;
+    completionNotifiedAt.set(entry.sessionId, now());
+    try {
+      await reply(entry.lastInbound, completionNotice(event, entry.lastText, 400));
+    } catch (error) {
+      logger.warn?.(`cc-connect: duplicate completion notice failed: ${error?.message ?? error}`);
     }
   }
 
@@ -1927,7 +2236,47 @@ export function createRuntime(deps) {
      * @param {object} payload the parsed `im.message.receive_v1` envelope
      */
     async handleInbound(payload) {
-      const result = await this.handleInboundInner(payload);
+      const inbound = normalizeInbound(payload);
+      if (inbound === null) {
+        stats.ignored += 1;
+        return { handled: false, reason: 'not-a-message' };
+      }
+      const dedup = deps.dedup;
+      if (dedup === undefined || typeof dedup.start !== 'function') {
+        // Compatibility for an injected legacy deduplicator.
+        if (dedup?.accept?.(inbound.messageId) === false) {
+          stats.ignored += 1;
+          return { handled: false, reason: 'duplicate' };
+        }
+        const result = await this.handleNormalized(inbound);
+        rememberInbound(payload, result);
+        return result;
+      }
+
+      const claim = dedup.start(inbound.messageId, async () => {
+        try {
+          const result = await this.handleNormalized(inbound);
+          // A retryable processing error must remain redeliverable. Everything else
+          // (accepted prompt, command, or a definitive gate decision) is committed
+          // so a redelivery after a lost ACK cannot run a second time.
+          if (result?.reason === 'error') dedup.release(inbound.messageId);
+          else dedup.commit(inbound.messageId);
+          return result;
+        } catch (error) {
+          dedup.release(inbound.messageId);
+          throw error;
+        }
+      });
+      if (claim.state === 'done') {
+        stats.ignored += 1;
+        const result = { handled: false, reason: 'duplicate' };
+        rememberInbound(payload, result);
+        return result;
+      }
+      // A concurrent redelivery waits for the first attempt and reports its outcome,
+      // so an ACK is only sent once the prompt was really accepted.
+      const result = await claim.promise;
+      if (result?.reason === 'error') result.ack = 'retry';
       rememberInbound(payload, result);
       return result;
     },
@@ -1947,11 +2296,6 @@ export function createRuntime(deps) {
       if (inbound === null) {
         stats.ignored += 1;
         return { handled: false, reason: 'not-a-message' };
-      }
-      // Redelivery is dropped before it can start a second turn.
-      if (deps.dedup !== undefined && deps.dedup.accept(inbound.messageId) === false) {
-        stats.ignored += 1;
-        return { handled: false, reason: 'duplicate' };
       }
       return this.handleNormalized(inbound);
     },
@@ -2064,32 +2408,46 @@ export function createRuntime(deps) {
 
         // Queue depth: refuse rather than pile up turns the model cannot get to.
         const entry = conversationFor(inbound.chatId, topicId);
-        const inFlight = running.get(keyFor(inbound.chatId, topicId)) ?? 0;
+        const inFlight = activeTurnCount(entry);
         if (policy.queueMaxDepth > 0 && inFlight >= policy.queueMaxDepth) {
           await reply(inbound, `当前还有 ${inFlight} 个任务在跑，超出队列上限（${policy.queueMaxDepth}），请稍后再发。`);
           stats.ignored += 1;
           return { handled: false, reason: 'queue-full' };
         }
-        const runKey = keyFor(inbound.chatId, topicId);
-        running.set(runKey, inFlight + 1);
 
         let sessionId;
+        let turn = null;
         try {
           sessionId = await ensureSession(inbound, entry, binding, route.sessionId);
           entry.lastActivity = now();
-          await deps.sessions.sendInput(sessionId, await buildPrompt(inbound));
+          const prompt = await buildPrompt(inbound);
+          // Quiet hours suppress the push, never the work: the turn still runs.
+          const quiet = await deps.quiet.shouldSuppressPush(new Date(now()));
+          turn = newTurn(entry, inbound, sessionId);
+          turn.suppressPush = quiet === true;
+          entry.turns.push(turn);
+          // Bound per-conversation memory: terminal turns keep only a short history.
+          const terminal = entry.turns.filter((item) => item.state === 'done');
+          for (let index = 0; index < terminal.length - MAX_TURN_HISTORY; index += 1) {
+            const stale = entry.turns.indexOf(terminal[index]);
+            if (stale !== -1) entry.turns.splice(stale, 1);
+          }
+          await deps.sessions.sendInput(sessionId, prompt);
         } catch (error) {
-          // Release the slot when setup fails before any turn starts, otherwise repeated
-          // failures permanently fill `queueMaxDepth` because `finalize` will never fire.
-          const current = running.get(runKey) ?? 0;
-          if (current > 0) running.set(runKey, current - 1);
+          // Setup failed before the prompt was accepted: there is no live turn to
+          // release, but remove the placeholder so it cannot occupy a queue slot.
+          if (turn !== null) {
+            turn.state = 'done';
+            clearTurnTimers(turn);
+            const at = entry.turns.indexOf(turn);
+            if (at !== -1) entry.turns.splice(at, 1);
+            diag('prompt-rejected', { sessionId: turn.sessionId, error: String(error?.message ?? error).slice(0, 160) });
+          }
           throw error;
         }
-        startTurnTimer(entry, sessionId);
+        startTurnTimer(entry, turn);
 
-        // Quiet hours suppress the push, never the work: the session already ran.
-        const quiet = await deps.quiet.shouldSuppressPush(new Date(now()));
-        if (quiet) {
+        if (turn.suppressPush === true) {
           stats.handled += 1;
           return {
             handled: true, kind: 'quiet', sessionId, route: route.kind,
@@ -2098,7 +2456,7 @@ export function createRuntime(deps) {
           };
         }
 
-        await flush(entry);
+        await flushTurn(entry, turn);
         stats.handled += 1;
         return {
           handled: true, kind: 'prompt', sessionId, route: route.kind,
@@ -2276,13 +2634,45 @@ export function createRuntime(deps) {
       return deps.rest.sendCard(chatId, card);
     },
 
-    /** Stop every timer and follow stream. */
-    shutdown() {      for (const [, entry] of conversations) {
-        if (entry.timer !== null) clearTimeout(entry.timer);
-        entry.timer = null;
+    /** Stop every timer and follow stream, folding cards that can no longer update. */
+    async shutdown() {
+      const closing = [];
+      for (const [, entry] of conversations) {
+        for (const turn of liveTurns(entry)) {
+          turn.state = 'done';
+          clearTurnTimers(turn);
+          deps.progress.cancel(turn.card);
+          closing.push(flushTurn(entry, turn, { force: true, manual: true }));
+        }
       }
+      const wait = Promise.allSettled(closing);
       deps.sessions.closeAll();
       conversations.clear();
+      await wait;
+    },
+
+    /** The card state for a conversation, for tests and diagnostics. */
+    diagnostics() {
+      const rows = [];
+      for (const entry of conversations.values()) {
+        const live = liveTurns(entry);
+        if (live.length === 0) continue;
+        rows.push({
+          chatId: entry.chatId, topicId: entry.topicId, sessionId: entry.sessionId,
+          running: live.filter((turn) => turn.state === 'running').length,
+          queued: live.filter((turn) => turn.state === 'queued').length,
+          turns: live.map((turn) => ({
+            seq: turn.seq, turn: turn.turnNo, state: turn.state,
+            card: turn.cardMessageId || '', retries: turn.retryAttempt,
+            queuedPush: turn.suppressPush === true,
+          })),
+        });
+      }
+      return {
+        conversations: rows,
+        deliveryFailures: deliveryFailures.map((entry) => ({ ...entry })),
+        lastInbound: inboundLog.at(-1) ?? null,
+      };
     },
 
     /** The card state for a conversation, for tests and diagnostics. */

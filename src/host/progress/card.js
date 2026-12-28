@@ -20,6 +20,7 @@ import { prepareCardMarkdown } from '../feishu/markdown.js';
  */
 
 export const STATUS = Object.freeze({
+  Queued: 'queued',
   Running: 'running',
   Completed: 'completed',
   Canceled: 'canceled',
@@ -183,6 +184,20 @@ export function createProgressCard(options = {}) {
       return card;
     },
 
+    /** A prompt accepted by DSH while the session is still busy with an earlier turn. */
+    queued(card) {
+      card.status = STATUS.Queued;
+      card.dirty = true;
+      return card;
+    },
+
+    /** The host actually started this turn (`turn/start`). */
+    resume(card) {
+      card.status = STATUS.Running;
+      card.dirty = true;
+      return card;
+    },
+
     /**
      * Render the card state into a Feishu interactive card.
      *
@@ -302,6 +317,7 @@ export function createProgressCard(options = {}) {
 }
 
 const STATUS_LABEL = Object.freeze({
+  [STATUS.Queued]: '排队中',
   [STATUS.Running]: '运行中',
   [STATUS.Completed]: '已完成',
   [STATUS.Canceled]: '已取消',
@@ -309,6 +325,7 @@ const STATUS_LABEL = Object.freeze({
 });
 
 const TEMPLATE = Object.freeze({
+  [STATUS.Queued]: 'grey',
   [STATUS.Running]: 'blue',
   [STATUS.Completed]: 'green',
   [STATUS.Canceled]: 'grey',
@@ -323,6 +340,7 @@ const TEMPLATE = Object.freeze({
  * wrong before (the answer never arrived at all).
  */
 const STATE_META = Object.freeze({
+  [STATUS.Queued]: { label: '排队中', template: 'grey', footer: '已收到，正在等待当前回合结束后开始。' },
   [STATUS.Running]: { label: '进行中', template: 'blue', footer: '' },
   [STATUS.Completed]: {
     label: '已完成',
