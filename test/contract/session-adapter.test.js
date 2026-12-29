@@ -324,7 +324,7 @@ test('the adapter exposes no permission-mode call, because the Host has none', a
 
 test('model switching uses the contracts read from the Host bundle', async () => {
   const { adapter, calls } = harness({
-    'session/modelCatalog': () => ({
+    'model/catalog': () => ({
       default: { provider: 'deepseek', model: 'v4' },
       groups: [
         { id: 'deepseek', name: 'DeepSeek', models: [
@@ -342,11 +342,36 @@ test('model switching uses the contracts read from the Host bundle', async () =>
   assert.equal(catalog[1].label, 'V4 Pro');
 
   assert.deepEqual(await adapter.defaultModel(), { provider: 'deepseek', model: 'v4', reasoningEffort: '' });
+  assert.deepEqual(calls.slice(0, 2).map((entry) => entry.method), ['model/catalog', 'model/catalog']);
   await adapter.selectModel('session-1', { provider: 'deepseek', model: 'v4-pro' });
   assert.deepEqual(calls.at(-1), {
     method: 'session/selectModel',
     params: { sessionId: 'session-1', provider: 'deepseek', model: 'v4-pro' },
   });
+});
+
+test('history reads the real session/events contract and keeps only messages', async () => {
+  const { adapter, calls } = harness({
+    'session/events': () => ({
+      cursor: 9,
+      hasMore: false,
+      records: [
+        { type: 'event', event: { type: 'user/message', seq: 1, data: { content: [{ type: 'text', text: 'hi' }] } } },
+        { type: 'event', event: { type: 'tool/call', seq: 2, data: { name: 'pwsh' } } },
+        { type: 'event', event: { type: 'assistant/message', seq: 3, data: { message: { content: [{ type: 'text', text: 'hello' }] } } } },
+        { type: 'event', event: { type: 'turn/end', seq: 4, data: { reason: { kind: 'completed' } } } },
+      ],
+    }),
+  });
+  const rows = await adapter.pageMessages('session-1', 7);
+  assert.deepEqual(calls, [{
+    method: 'session/events',
+    params: { address: { kind: 'session', sessionId: 'session-1' }, maxMessages: 7 },
+  }]);
+  assert.deepEqual(rows, [
+    { type: 'user/message', data: { content: [{ type: 'text', text: 'hi' }] } },
+    { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'hello' }] } } },
+  ]);
 });
 
 test('a reasoning effort rides along with the model selection', async () => {

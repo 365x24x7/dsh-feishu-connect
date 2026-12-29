@@ -331,14 +331,14 @@ export function createSessionAdapter(options) {
     /**
      * Every routable model, flattened to `provider/model`.
      *
-     * Shape read from the Host's own contract (`session/modelCatalog`):
+     * Shape read from the Host's own contract (`modelController.catalog()`):
      * `{ default:{provider,model,reasoningEffort?},
      *    groups:[{ id, name, models:[{ id, name, reasoning:{ efforts:[{id,…}] } }] }] }`.
      *
      * @returns {Promise<Array<{provider: string, model: string, label: string, efforts: string[]}>>}
      */
     async modelCatalog() {
-      const response = await rpc('session/modelCatalog', {});
+      const response = await rpc('model/catalog', {});
       const groups = Array.isArray(response?.groups) ? response.groups : [];
       const out = [];
       for (const group of groups) {
@@ -362,7 +362,7 @@ export function createSessionAdapter(options) {
 
     /** The model the Host currently treats as the default for new sessions. */
     async defaultModel() {
-      const response = await rpc('session/modelCatalog', {});
+      const response = await rpc('model/catalog', {});
       const selected = response?.default;
       if (selected === null || typeof selected !== 'object') return null;
       return {
@@ -420,9 +420,12 @@ export function createSessionAdapter(options) {
     /**
      * The last few messages of a session, for `/history` (v1's `renderHistoryCard`).
      *
-     * The host's `session/page` is the only read path that works for a session this plugin
-     * is not following (a desktop session), which is exactly when `/history` is useful.
-     * `throughSeq: -1` means 「as of the latest event」.
+     * The host's `session/events` is the only read path that works for a session this
+     * plugin is not following (a desktop session), which is exactly when `/history` is
+     * useful. `session/events` is the current name for the deprecated `session/page`.
+     * Omitting `throughSeq` selects the observed log end. Sending `throughSeq: -1`
+     * passes validation but `paginate` computes its slice end from `throughSeq + 1`,
+     * yielding an empty page for every real session (the original live bug).
      *
      * @param {string} sessionId
      * @param {number} [maxMessages]
@@ -430,9 +433,8 @@ export function createSessionAdapter(options) {
      */
     async pageMessages(sessionId, maxMessages = 10) {
       const limit = Number.isInteger(maxMessages) && maxMessages > 0 ? Math.min(maxMessages, 50) : 10;
-      const response = await rpc('session/page', {
+      const response = await rpc('session/events', {
         address: { kind: 'session', sessionId },
-        throughSeq: -1,
         maxMessages: limit,
       });
       const records = Array.isArray(response?.records) ? response.records : [];

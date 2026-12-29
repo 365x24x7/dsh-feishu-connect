@@ -152,6 +152,41 @@ export function parseReasoning(args, efforts) {
   return { ok: true, effort: target };
 }
 
+/**
+ * Resolve `/remind <delay> <task>` against the Host's structured Schedule API.
+ *
+ * DSH exposes reminders as model tools (`schedule_create` etc.) backed by the
+ * `schedule` service; it does not install slash commands named `/schedule_create`
+ * or `/schedule_list`. The Feishu command therefore builds the typed request
+ * itself. This parser deliberately supports the relative delays the help text
+ * promises instead of guessing at arbitrary natural-language dates.
+ *
+ * @param {string|string[]} input command arguments or the joined tail
+ * @returns {{ok: true, afterSeconds: number, task: string} | {ok: false, error: string}}
+ */
+export function parseReminder(input) {
+  const text = (Array.isArray(input) ? input.join(' ') : String(input ?? '')).trim().replace(/\s+/g, ' ');
+  const usage = '用法：/remind <时间与事项>，例如 /remind 10分钟后 喝水。支持秒、分钟、小时、天、周（如 30秒后、2小时后、1天后）。';
+  if (text === '') return { ok: false, error: usage };
+  const matched = text.match(/^(\d+)\s*(秒|秒钟|分钟|分|小时|钟头|时|天|日|周|星期)\s*(?:后|之后|以后)\s*(.*)$/);
+  if (matched === null) return { ok: false, error: `没看懂提醒时间。${usage}` };
+  const amount = Number(matched[1]);
+  const factors = {
+    秒: 1, 秒钟: 1,
+    分钟: 60, 分: 60,
+    小时: 3600, 钟头: 3600, 时: 3600,
+    天: 86400, 日: 86400,
+    周: 604800, 星期: 604800,
+  };
+  const afterSeconds = amount * factors[matched[2]];
+  if (!Number.isSafeInteger(afterSeconds) || afterSeconds <= 0) {
+    return { ok: false, error: '提醒时间必须是大于 0 的整数，并且不能超出可表示的范围。' };
+  }
+  const task = matched[3].trim().replace(/^(?:请\s*)?(?:提醒我|提醒一下|提醒)\s*/, '').trim();
+  if (task === '') return { ok: false, error: `缺少提醒事项。${usage}` };
+  return { ok: true, afterSeconds, task };
+}
+
 /** Render the `/model` listing, marking the current selection. */
 export function formatModelList(catalog, current = null) {
   const list = Array.isArray(catalog) ? catalog : [];

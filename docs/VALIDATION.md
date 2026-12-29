@@ -22,3 +22,29 @@
 - 在全新 DSH profile 中从 GitHub URL 远程安装（本次用本地新仓库路径安装）；真实桌面页面交互。
 - macOS 实机运行；GitHub Actions 只覆盖配置的操作系统。
 - npm 发布或 DSH 插件市场收录；本版本不包含这两项操作。
+
+## 2026-12-29 — 真实飞书 / DSH 会话交互回归
+
+### 已实机验证
+
+- 环境：Windows、DSH Desktop 0.3.0-rc.5、真实飞书企业自建应用与测试群。DSH「飞书」页显示已连接；「发一条测试消息」返回读回成功；「建群验证」完成建群、收到群内 @ 消息、机器人在群内回复并读回、解散临时群；「清理临时群」返回通过。
+- 飞书测试群：顶部新消息创建独立话题与 DSH 会话，进度卡完成并送达最终答复；话题内继续发消息沿用同一会话；`/new` 后下一条消息创建另一会话；`/name` 重命名并用 `/current` 读回；`/switch` 按标题切换回旧会话；`/delete` 打开归档选择器、确认卡、点击「确认归档」成功移出可恢复会话。
+- 已执行并核对回执：`/help`、`/config`、`/version`、`/whoami`、`/status`、`/hours`、`/dir`、`/current`、`/todo`、`/mode`、`/model`、`/reasoning`、`/list`、`/bind`、`/workspace`、`/search`、`/history`、`/allow`、`/quiet`（切换后恢复 full）、`/plan off`、`/goal`、`/feedback`、`/reminders`、`/remind`、`/new`、`/name`、`/switch`、`/delete`。
+- 其中 `/search` 返回 DSH 部署关闭了会话查询索引的明确错误；`/goal` 返回当前未设置目标，`/feedback` 无正文返回用法提示，属于宿主预期行为。
+
+### 本轮发现并修复
+
+- `/model` 与 `/reasoning` 报 `session/modelCatalog` 不存在。模型目录实际来自 Host 的 `modelController.catalog()`；现在通过 `model/catalog` 命名空间调用。
+- `/history` 返回「这个会话还没有消息」。原请求使用已弃用的 `session/page` 且带 `throughSeq: -1`，真实分页切片为空；现在调用 `session/events` 并省略 `throughSeq`，以读取最新消息页。
+- `/remind`、`/reminders` 报宿主不认识 `/schedule_create`、`/schedule_list`。DSH 只提供 `schedule_*` 模型工具及 `schedule` 服务，不存在这些斜杠命令；现在由 `createHostBridge` 直接调用 `schedule.catalog()` 与 `schedule.create()`，以当前会话为投递目标，且列表只返回当前会话相关提醒。
+- 保留同一分支先前未提交的修复：`/switch` 写入后在重启时保留显式选择；旧状态里工作区 `path` 为空时从 DSH 工作区注册表修复并在创建会话、`/dir`、`/status` 中使用真实目录。
+
+### 自动化回归
+
+- 标准模式下执行 `npm test`：**885 项测试，885 通过，0 失败**。
+- `node scripts/verify-package.mjs`：通过，包清单 43 个文件、233,167 字节。
+- 新增宿主契约测试覆盖 `modelController.catalog()`、`session/events` 分页参数、`schedule.catalog()` / `schedule.create()`，以及提醒命令解析与当前会话过滤。
+
+### 生效说明
+
+本轮实机验证时，运行中的 DSH Desktop 仍加载修复前已导入的 ESM 模块；源码修改后需要完全重启 DSH 才会生效。上述修复后的新契约已由标准自动化套件及对已安装 DSH 0.3.0-rc.5 源码/服务契约的只读核对验证，尚未在重启后的同一飞书应用上复测。

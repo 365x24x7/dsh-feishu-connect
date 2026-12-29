@@ -13,6 +13,7 @@ import {
   helpText,
   parseCommand,
   parseMode,
+  parseReminder,
   parseSwitch,
   parseWorkspace,
   shortId,
@@ -59,6 +60,24 @@ test('a bare slash is an error', () => {
 test('an empty message is not a command', () => {
   assert.equal(parseCommand('').isCommand, false);
   assert.equal(parseCommand(undefined).isCommand, false);
+});
+
+// --- /remind parsing -------------------------------------------------------
+
+test('relative reminder delays become seconds and keep the task', () => {
+  assert.deepEqual(parseReminder('10分钟后 喝水'), { ok: true, afterSeconds: 600, task: '喝水' });
+  assert.deepEqual(parseReminder(['2', '小时', '后', '提醒我', '提交报告']), { ok: true, afterSeconds: 7200, task: '提交报告' });
+  assert.deepEqual(parseReminder('30秒钟之后 请提醒一下 检查构建'), { ok: true, afterSeconds: 30, task: '检查构建' });
+  assert.deepEqual(parseReminder('1天后 备份'), { ok: true, afterSeconds: 86400, task: '备份' });
+});
+
+test('an invalid or incomplete reminder is refused with usable guidance', () => {
+  const empty = parseReminder('');
+  assert.equal(empty.ok, false);
+  assert.match(empty.error, /用法/);
+  assert.match(parseReminder('喝水').error, /没看懂提醒时间/);
+  assert.match(parseReminder('10分钟后').error, /缺少提醒事项/);
+  assert.match(parseReminder('0分钟后 喝水').error, /大于 0/);
 });
 
 // --- /mode ----------------------------------------------------------------

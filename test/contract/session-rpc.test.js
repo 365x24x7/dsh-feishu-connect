@@ -68,6 +68,42 @@ test('session methods map onto the sessionController service', async () => {
   assert.deepEqual(controller.calls.map((call) => call.method), ['create', 'prompt', 'cancel']);
 });
 
+test('the model catalogue comes from modelController, not sessionController', async () => {
+  const controller = fakeController();
+  const catalogCalls = [];
+  const modelController = {
+    async catalog() {
+      catalogCalls.push(arguments.length);
+      return { default: { provider: 'deepseek', model: 'v4' }, groups: [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'v4', name: 'V4' }] }] };
+    },
+  };
+  const seam = resolveSessionSeam({ ctx: fakeCtx({ sessionController: controller, modelController }) });
+  const adapter = createSessionAdapter({ rpc: seam.rpc });
+  const catalog = await adapter.modelCatalog();
+  assert.deepEqual(catalog, [{ provider: 'deepseek', model: 'v4', label: 'V4', efforts: [] }]);
+  assert.deepEqual(await adapter.defaultModel(), { provider: 'deepseek', model: 'v4', reasoningEffort: '' });
+  assert.equal(catalogCalls.length, 2);
+  assert.equal(controller.calls.some((call) => call.method === 'modelCatalog'), false, 'no shrinking sessionController is called');
+});
+
+test('history calls sessionController.events with a live signal and its page request', async () => {
+  let seen;
+  const controller = fakeController({
+    async events(request, signal) {
+      seen = { request, signal };
+      return { cursor: 3, hasMore: false, records: [] };
+    },
+  });
+  const seam = resolveSessionSeam({ ctx: fakeCtx({ sessionController: controller }) });
+  const adapter = createSessionAdapter({ rpc: seam.rpc });
+  await adapter.pageMessages('session-1', 4);
+  assert.deepEqual(seen.request, {
+    address: { kind: 'session', sessionId: 'session-1' }, maxMessages: 4,
+  });
+  assert.ok(seen.signal instanceof AbortSignal, 'the controller receives a real signal');
+  assert.equal(seen.signal.aborted, false);
+});
+
 test('an omitted caller signal becomes a live AbortSignal for required-signal methods', async () => {
   // The installed DSH controller's prompt starts with signal.throwIfAborted(). Forwarding
   // `undefined` produced "Cannot read properties of undefined (reading 'throwIfAborted')"

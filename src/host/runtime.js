@@ -24,7 +24,7 @@ import { answerCard, formatElapsed, formatTimestamp, splitMessage, truncateText 
 import { messageText } from './session/mapper.js';
 import {
   parseCommand, parseSwitch, parseWorkspace, formatSessionList, helpText, stripMention,
-  parseModelSwitch, parseReasoning, formatModelList, MODES,
+  parseModelSwitch, parseReasoning, parseReminder, formatModelList, MODES,
 } from './commands.js';
 import { STATUS } from './progress/card.js';
 import { archiveCallback, parseArchiveCallback, parseCommandCallback } from './interaction/callback.js';
@@ -175,6 +175,15 @@ export function formatWorkspaceList(workspaces) {
   if (list.length === 0) return 'DSH 里还没有工作区：先在桌面里打开一个文件夹，或用 /bind <目录路径> 直接绑定。';
   const rows = list.map((entry, index) => `  ${index + 1}. ${entry.title || entry.path || entry.workspaceId}`);
   return ['DSH 里已有的工作区：', ...rows].join('\n');
+}
+
+/** Local, minute-level display for a scheduled task timestamp. */
+function reminderTime(value) {
+  const time = new Date(value);
+  if (Number.isNaN(time.getTime())) return '';
+  return time.toLocaleString('zh-CN', {
+    month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+  });
 }
 
 export function createRuntime(deps) {
@@ -1450,33 +1459,64 @@ export function createRuntime(deps) {
       case 'remind':
       case 'reminders': {
         // v1's /cron /timer /heartbeat lived in the daemon; DSH keeps the same capability
-        // in its own `schedule_*` model tools, and a reminder delivers back into its
-        // original session — which means it reaches this chat through the existing
-        // turn-end notification chain. Running the tool via the host's command runner
-        // is the same path the desktop input box takes.
+        // in its `schedule` service, behind its `schedule_*` model tools. Those tools are
+        // not slash commands: routing `/schedule_list` through `commands.execute` failed
+        // with 「宿主不认识这条命令」. Build the typed Schedule request directly instead.
         const host = typeof deps.host === 'function' ? deps.host() : null;
         if (host === null) {
           await reply(inbound, '当前运行模式无法管理提醒，请在 DSH 桌面端操作。');
           return;
         }
         const entry = conversationFor(inbound.chatId, inbound.threadId || null);
+        if (entry.sessionId === '') {
+          await reply(inbound, '还没有会话。先发一条消息创建会话，再用 /remind 或 /reminders。');
+          return;
+        }
         if (command.name === 'reminders') {
-          const result = await host.runCommand(entry.sessionId, '/schedule_list');
-          if (result.ok === false) { await reply(inbound, `❌ ${result.error}`); return; }
-          await reply(inbound, result.text);
+          if (typeof host.listReminders !== 'function') {
+            await reply(inbound, '当前 DSH 不提供定时任务服务（schedule），无法查看提醒。');
+            return;
+          }
+          const listed = await host.listReminders(entry.sessionId);
+          if (listed.ok !== true) { await reply(inbound, `❌ ${listed.error}`); return; }
+          const items = Array.isArray(listed.items) ? listed.items : [];
+          if (items.length === 0) {
+            await reply(inbound, '当前会话还没有提醒。用 /remind 10分钟后 喝水 创建一个。');
+            return;
+          }
+          const statusLabel = { active: '生效中', paused: '已暂停', ended: '已结束' };
+          const rows = items.slice(0, 20).map((item, index) => {
+            const when = reminderTime(item?.scheduledAt);
+            const state = statusLabel[item?.status] ?? String(item?.status ?? '');
+            return `${index + 1}. ${String(item?.title ?? '(无标题)')}${state === '' ? '' : ` · ${state}`}${when === '' ? '' : ` · 下次 ${when}`}`;
+          });
+          const more = items.length > rows.length ? `\n还有 ${items.length - rows.length} 个未显示。` : '';
+          await reply(inbound, [`⏰ 当前会话的提醒（${items.length}）：`, ...rows].join('\n') + more);
           return;
         }
-        const spec = command.args.join(' ').trim();
-        if (spec === '') {
-          await reply(inbound, '用法：/remind <时间与事项>，例如 /remind 10分钟后 提醒我喝水；/reminders 查看已有提醒。');
+        const parsed = parseReminder(command.args);
+        if (parsed.ok !== true) {
+          await reply(inbound, parsed.error);
           return;
         }
-        const result = await host.runCommand(entry.sessionId, `/schedule_create ${spec}`);
-        if (result.ok === false) {
-          await reply(inbound, `❌ ${result.error}`);
+        if (typeof host.createReminder !== 'function') {
+          await reply(inbound, '当前 DSH 不提供定时任务服务（schedule），无法创建提醒。');
           return;
         }
-        await reply(inbound, `⏰ 已创建提醒：\n${result.text}`);
+        const created = await host.createReminder(entry.sessionId, {
+          afterSeconds: parsed.afterSeconds,
+          task: parsed.task,
+        });
+        if (created.ok !== true) {
+          await reply(inbound, `❌ ${created.error}`);
+          return;
+        }
+        const when = reminderTime(created.scheduledAt);
+        await reply(inbound, [
+          `⏰ 已创建提醒：${parsed.task}`,
+          ...(when === '' ? [] : [`下次提醒：${when}`]),
+          '用 /reminders 查看；可在 DSH 的自动化任务里暂停或删除。',
+        ].join('\n'));
         return;
       }
       case 'todo': {
@@ -1744,8 +1784,11 @@ export function createRuntime(deps) {
         const entry = conversationFor(inbound.chatId, inbound.threadId || null);
         const binding = deps.routing.resolve(inbound.chatId, inbound.threadId || null);
         const workspace = binding === null ? null : deps.routing.workspaces().find((item) => item.id === binding.workspaceId) ?? null;
+        const workspacePath = workspace?.path !== undefined && workspace.path !== ''
+          ? workspace.path
+          : await refreshWorkspacePath(binding?.workspaceId ?? '', entry.sessionId);
         await replyCardTo(inbound, dirCard({
-          workspacePath: workspace?.path ?? '',
+          workspacePath,
           sessionId: entry.sessionId,
         }));
         return;
@@ -1754,6 +1797,10 @@ export function createRuntime(deps) {
         const quietState = await deps.quiet.evaluate(new Date(now()));
         const binding = deps.routing.resolve(inbound.chatId, inbound.threadId || null);
         const workspace = binding === null ? null : deps.routing.workspaces().find((item) => item.id === binding.workspaceId) ?? null;
+        const entry = conversationFor(inbound.chatId, inbound.threadId || null);
+        const workspacePath = workspace?.path !== undefined && workspace.path !== ''
+          ? workspace.path
+          : await refreshWorkspacePath(binding?.workspaceId ?? '', entry.sessionId);
         // v1's checklist row 「缺回调=卡片按钮无响应」: without a `card.action.trigger`
         // subscription the buttons render but the click never reaches us. Three states:
         // unknown (the connection never reported either way), none seen, seen.
@@ -1772,8 +1819,8 @@ export function createRuntime(deps) {
           运行时长: formatElapsed(now() - startedAt, policy.language),
           语言: policy.language,
           显示档位: policy.displayMode,
-          会话: conversationFor(inbound.chatId, inbound.threadId || null).sessionId || '(无)',
-          工作区: workspace?.path ?? '(未绑定)',
+          会话: entry.sessionId || '(无)',
+          工作区: workspacePath === '' ? '(未绑定)' : workspacePath,
           静默时段: quietState.enabled === false ? '未启用' : (quietState.quiet ? '静默中' : '非静默'),
           模型: policy.model === '' ? '(跟随宿主)' : `\`${policy.model}\``,
           思考档: policy.reasoningEffort === '' ? '(跟随宿主)' : `\`${policy.reasoningEffort}\``,
@@ -2100,13 +2147,19 @@ export function createRuntime(deps) {
     // the absence of both permits a create; otherwise a restart silently forks a
     // second session while the card still looks as if it went to the right place.
     let sessionId = resolvedSessionId || entry.sessionId;
-    if (sessionId !== '' && entry.sessionId === sessionId && deps.sessions.isFollowing(sessionId)) return sessionId;
+    if (sessionId !== '' && entry.sessionId === sessionId && deps.sessions.isFollowing(sessionId)) {
+      if (entry.workspacePath === '') {
+        entry.workspacePath = await refreshWorkspacePath(binding?.workspaceId ?? '', sessionId);
+      }
+      return sessionId;
+    }
 
     if (sessionId === '') {
-      const workspace = deps.routing.workspaces().find((item) => item.id === binding.workspaceId);
+      let workspacePath = deps.routing.workspaces().find((item) => item.id === binding.workspaceId)?.path ?? '';
+      if (workspacePath === '') workspacePath = await refreshWorkspacePath(binding?.workspaceId ?? '', '');
       const created = await deps.sessions.createSession({
         workspaceId: binding.workspaceId,
-        cwd: workspace?.path ?? '',
+        cwd: workspacePath,
         // The model is chosen at creation time, which is exactly how v1 passed it
         // (agent/dsh/dsh.go BaseOpts). `session/create` accepts `model` and
         // `reasoning_effort`, so a per-chat model needs no extra call.
@@ -2115,7 +2168,7 @@ export function createRuntime(deps) {
       });
       sessionId = created.sessionId;
       entry.sessionId = sessionId;
-      deps.routing.addSession(binding.workspaceId, workspace?.path ?? '', sessionId);
+      deps.routing.addSession(binding.workspaceId, workspacePath, sessionId);
       // Bind on the RESOLVED binding's own key: when a message arrives inside a topic of
       // a chat-level-bound group the exact (chat, thread) row does not exist, and
       // demanding it threw `routing: no binding` — the 2026-12-13 report. The store also
@@ -2141,6 +2194,9 @@ export function createRuntime(deps) {
 
     // The answer footer needs the folder; the turn's clock lives on each turn.
     entry.workspacePath = deps.routing.workspaces().find((item) => item.id === binding.workspaceId)?.path ?? '';
+    if (entry.workspacePath === '') {
+      entry.workspacePath = await refreshWorkspacePath(binding?.workspaceId ?? '', sessionId);
+    }
 
     await deps.sessions.followSession(sessionId, {
       onEvent: (event) => {
@@ -2504,6 +2560,43 @@ export function createRuntime(deps) {
       logger.warn?.(`cc-connect: workspace lookup for the notice failed: ${error?.message ?? error}`);
     }
     return headerCwd;
+  }
+
+  /**
+   * Heal an empty workspace path from the host registry.
+   *
+   * Older state files can carry a workspace row with `path: ''` (the id was
+   * persisted, the directory was not). The session still runs in the right
+   * folder because DSH owns the workspace id, but every plugin surface that
+   * reads `routing.workspaces()` — `/dir`, `/status`, the approval card's
+   * project label and the answer footer — then claims the workspace is unbound.
+   * Ask the host once for the id (or for the session's workspace) and write the
+   * discovered path back, without ever overwriting a path the user already has.
+   */
+  async function refreshWorkspacePath(workspaceId = '', sessionId = '') {
+    if (workspaceId !== '') {
+      const local = deps.routing.workspaces().find((item) => item.id === workspaceId);
+      if (local?.path !== undefined && local.path !== '') return local.path;
+    }
+    if (typeof deps.sessions.listWorkspaces !== 'function') return '';
+    try {
+      const listed = await deps.sessions.listWorkspaces();
+      const byId = workspaceId === ''
+        ? undefined
+        : listed.find((item) => item.workspaceId === workspaceId);
+      const bySession = sessionId === ''
+        ? undefined
+        : listed.find((item) => Array.isArray(item.sessionIds) && item.sessionIds.includes(sessionId));
+      const match = byId ?? bySession;
+      if (match === undefined || typeof match.path !== 'string' || match.path === '') return '';
+      if (typeof match.workspaceId === 'string' && match.workspaceId !== '') {
+        deps.routing.registerWorkspace(match.workspaceId, match.path);
+      }
+      return match.path;
+    } catch (error) {
+      logger.warn?.(`cc-connect: workspace path lookup failed: ${error?.message ?? error}`);
+      return '';
+    }
   }
 
   return {

@@ -65,6 +65,10 @@ function fakeSessions(options = {}) {
     calls,
     async createSession(request = {}) { calls.push({ method: 'create', request }); nextId += 1; return { sessionId: `session-${nextId}`, grouped: true }; },
     async resolveWorkspace() { return 'ws-1'; },
+    async listWorkspaces() {
+      calls.push({ method: 'listWorkspaces' });
+      return options.workspaces ?? [{ workspaceId: 'ws-1', path: 'D:/work', title: 'work', sessionIds: [] }];
+    },
     async listSessions() { return options.sessions ?? []; },
     async followSession(sessionId, h) { calls.push({ method: 'follow', sessionId }); handlers.set(sessionId, h); return { close() {} }; },
     unfollowSession() { return true; },
@@ -107,7 +111,7 @@ function harness(options = {}) {
   const rest = fakeRest();
   const sessions = fakeSessions(options);
   const routing = createRoutingStore({ now: () => 1000 });
-  routing.registerWorkspace('ws-1', 'D:/work');
+  routing.registerWorkspace('ws-1', options.workspacePath ?? 'D:/work');
   const runtime = createRuntime({
     rest,
     sessions,
@@ -268,6 +272,19 @@ test('/dir shows the bound workspace', async () => {
   assert.match(rest.lastMessage(), /D:\/work/);
 });
 
+test('/dir and /status heal a persisted workspace whose path was empty', async () => {
+  const { runtime, rest, routing } = harness({ workspacePath: '' });
+  routing.bind('chat-1', null, 'ws-1');
+  assert.equal(routing.workspaces()[0].path, '', 'precondition: the old state row has no path');
+
+  await runtime.handleInbound(inbound('/dir'));
+  assert.match(rest.lastMessage(), /D:\/work/, '/dir asks the host registry instead of claiming unbound');
+  assert.equal(routing.workspaces()[0].path, 'D:/work', 'the discovered path is written back');
+
+  await runtime.handleInbound(inbound('/status'));
+  assert.match(rest.lastMessage(), /D:\/work/, '/status shows the healed workspace too');
+});
+
 test('/status reports the running shape', async () => {
   const { runtime, rest } = harness({ behaviour: { model: 'deepseek/v4' } });
   await runtime.handleInbound(inbound('/status'));
@@ -345,4 +362,78 @@ test('/plan runs the host command; without the host it says so instead of preten
   // No host bridge in this harness: the honest message names the desktop.
   assert.match(rest.lastMessage(), /当前运行模式无法切换计划模式|已执行/);
   assert.equal(sessions.calls.filter((entry) => entry.method === 'plan').length, 0, 'no phantom RPC');
+});
+
+// --- reminders use the typed Host Schedule service, not invented slash commands ---
+
+function reminderHarness() {
+  const created = [];
+  const listed = [];
+  let items = [];
+  const host = {
+    async createReminder(sessionId, reminder) {
+      created.push({ sessionId, ...reminder });
+      const task = {
+        id: 'rem-1', title: `提醒：${reminder.task}`, status: 'active',
+        scheduledAt: '2026-12-29T14:30:00.000Z', target: { kind: 'session', sessionId },
+      };
+      items = [task, ...items];
+      return { ok: true, id: task.id, scheduledAt: task.scheduledAt };
+    },
+    async listReminders(sessionId) {
+      listed.push(sessionId);
+      return { ok: true, items: items.filter((item) => item.target.sessionId === sessionId) };
+    },
+  };
+  return { host, created, listed };
+}
+
+async function bindAndStartChat(runtime, marker) {
+  await runtime.handleInbound(inbound('/bind 1'));
+  await runtime.handleInbound(inbound('go', { messageId: marker }));
+}
+
+test('/remind creates a typed one-shot reminder in the current session', async () => {
+  const { host, created } = reminderHarness();
+  const { runtime, rest } = harness({ deps: { host: () => host } });
+  await bindAndStartChat(runtime, 'om_go_remind');
+  await runtime.handleInbound(inbound('/remind 10分钟后 喝水', { threadId: 'om_go_remind', rootId: 'om_go_remind' }));
+
+  assert.deepEqual(created, [{ sessionId: 'session-1', afterSeconds: 600, task: '喝水' }]);
+  assert.match(rest.lastMessage(), /已创建提醒：喝水/);
+  assert.match(rest.lastMessage(), /\/reminders/);
+});
+
+test('/reminders lists only the current conversation and says when it is empty', async () => {
+  const { host, listed } = reminderHarness();
+  const { runtime, rest } = harness({ deps: { host: () => host } });
+  await bindAndStartChat(runtime, 'om_go_reminders');
+  await runtime.handleInbound(inbound('/reminders', { threadId: 'om_go_reminders', rootId: 'om_go_reminders' }));
+  assert.match(rest.lastMessage(), /当前会话还没有提醒/);
+
+  await runtime.handleInbound(inbound('/remind 2小时后 提交报告', { threadId: 'om_go_reminders', rootId: 'om_go_reminders' }));
+  await runtime.handleInbound(inbound('/reminders', { threadId: 'om_go_reminders', rootId: 'om_go_reminders' }));
+  const reply = rest.lastMessage();
+  assert.match(reply, /当前会话的提醒（1）/);
+  assert.match(reply, /提醒：提交报告/);
+  assert.match(reply, /生效中/);
+  assert.match(reply, /下次/);
+  assert.deepEqual(listed, ['session-1', 'session-1']);
+});
+
+test('/remind refuses a malformed schedule before touching the Host', async () => {
+  const { host, created } = reminderHarness();
+  const { runtime, rest } = harness({ deps: { host: () => host } });
+  await bindAndStartChat(runtime, 'om_go_remind_bad');
+  await runtime.handleInbound(inbound('/remind 明天 喝水', { threadId: 'om_go_remind_bad', rootId: 'om_go_remind_bad' }));
+  assert.deepEqual(created, []);
+  assert.match(rest.lastMessage(), /没看懂提醒时间/);
+});
+
+test('/remind without a session explains the next step instead of calling the Host with an empty id', async () => {
+  const { host, created } = reminderHarness();
+  const { runtime, rest } = harness({ deps: { host: () => host } });
+  await runtime.handleInbound(inbound('/remind 10分钟后 喝水'));
+  assert.deepEqual(created, []);
+  assert.match(rest.lastMessage(), /还没有会话/);
 });

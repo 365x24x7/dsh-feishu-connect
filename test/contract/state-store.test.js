@@ -198,13 +198,16 @@ test('every routing writer persists, so a /bind survives the restart', (t) => {
   routing.bind('oc_work', null, 'ws-1');
   routing.addSession('ws-1', 'D:/work/cc-work', 's1');
   routing.bindSession('oc_work', null, 's1');
+  routing.addSession('ws-1', 'D:/work/cc-work', 's2');
+  routing.selectSession('oc_work', null, 's2');
   stateStore.flush();
 
   // A fresh process (which is what a desktop restart is) reads it back.
   const reopened = createStateStore({ home, environment: {}, debounceMs: 1, now: () => 7 });
   const restored = createRoutingStore({ state: reopened.state.routing });
   assert.deepEqual(restored.bindings().map((entry) => entry.chatId), ['oc_work']);
-  assert.equal(restored.bindings()[0].sessionId, 's1');
+  assert.equal(restored.bindings()[0].sessionId, 's2');
+  assert.equal(restored.bindings()[0].explicit, true, 'a /switch choice survives a restart');
   assert.deepEqual(restored.workspaces().map((entry) => entry.id), ['ws-1']);
   assert.equal(restored.resolveDeliveryForSession('s1').chatId, 'oc_work', 'and it still resolves');
 });

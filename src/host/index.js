@@ -242,6 +242,22 @@ export function createRuntime(options = {}) {
     // Session titles live in a projection, not on the session object; this resolves and
     // caches them (fed by `session/title` events, backed by `session/list`).
     titles = createTitleResolver({ sessions, now: options.now, logger });
+    // A workspace row may predate the path column (or have been imported without
+    // it). Repair those empty paths from DSH's own registry before any command,
+    // approval card or answer footer asks routing.workspaces() for the folder.
+    try {
+      const knownWorkspaces = await sessions.listWorkspaces();
+      for (const workspace of knownWorkspaces) {
+        if (typeof workspace?.workspaceId !== 'string' || workspace.workspaceId === '') continue;
+        if (typeof workspace.path !== 'string' || workspace.path === '') continue;
+        const local = routing.workspaces().find((item) => item.id === workspace.workspaceId);
+        if (local !== undefined && local.path === '') {
+          routing.registerWorkspace(workspace.workspaceId, workspace.path);
+        }
+      }
+    } catch (error) {
+      logger.warn?.(`cc-connect: workspace path sync failed: ${error?.message ?? error}`);
+    }
 
     // v1's `group_qa`: a desktop session's cards go into the group of its workspace,
     // and into a topic of that session's own. Created per connection because it needs
@@ -1269,13 +1285,14 @@ function createRemoteEventCloser(ctx) {
  *
  * @param {object} ctx the plugin context
  */
-function createHostBridge(ctx) {
+export function createHostBridge(ctx) {
   const service = (name) => {
     try { return ctx.get?.(name) ?? null; } catch { return null; }
   };
   const agents = () => service('agents');
   const presets = () => service('permissionPresets');
   const commands = () => service('commands');
+  const schedules = () => service('schedule');
 
   /** Resolve the live agent for a session id, or explain why not. */
   function agentOf(sessionId) {
@@ -1371,6 +1388,54 @@ function createHostBridge(ctx) {
         return { ok: false, error: `执行失败：${error?.message ?? error}` };
       }
     },
+
+    /**
+     * Reminders belonging to this conversation. DSH's Schedule service is host-wide;
+     * filtering here prevents a chat from listing tasks created in another session.
+     * @param {string} sessionId
+     */
+    async listReminders(sessionId) {
+      const schedule = schedules();
+      if (schedule === null || typeof schedule.catalog !== 'function') {
+        return { ok: false, error: '宿主没有 schedule 服务（当前运行模式可能未启用定时任务）。' };
+      }
+      try {
+        const entries = await schedule.catalog();
+        const items = (Array.isArray(entries) ? entries : []).filter((item) => (
+          item?.target?.sessionId === sessionId
+          || (Array.isArray(item?.involvedSessionIds) && item.involvedSessionIds.includes(sessionId))
+        ));
+        return { ok: true, items };
+      } catch (error) {
+        return { ok: false, error: `读取提醒失败：${error?.message ?? error}` };
+      }
+    },
+
+    /**
+     * Create a one-shot reminder targeted at the current Session. The typed Schedule
+     * request is built by the Feishu command; there is no `/schedule_create` command.
+     * @param {string} sessionId
+     * @param {{afterSeconds: number, task: string}} reminder
+     */
+    async createReminder(sessionId, reminder) {
+      const schedule = schedules();
+      if (schedule === null || typeof schedule.create !== 'function') {
+        return { ok: false, error: '宿主没有 schedule 服务（当前运行模式可能未启用定时任务）。' };
+      }
+      try {
+        const task = String(reminder.task ?? '').trim();
+        const title = Array.from(`提醒：${task}`).slice(0, 120).join('');
+        const created = await schedule.create({
+          title,
+          prompt: `提醒我：${task}`,
+          timing: { kind: 'after', after_seconds: reminder.afterSeconds },
+          target: { kind: 'session', sessionId },
+        }, sessionId);
+        return { ok: true, id: String(created?.id ?? ''), scheduledAt: String(created?.scheduledAt ?? '') };
+      } catch (error) {
+        return { ok: false, error: `创建提醒失败：${error?.message ?? error}` };
+      }
+    },
   };
 }
 
@@ -1451,7 +1516,7 @@ export function apply(ctx, options = {}) {
     // silently never asks anyone.
     ctx.effect(() => {
       const names = ['approval', 'userQuestions', 'sessions', 'agents', 'webServer', 'logger', 'lifecycle', 'events',
-        'sessionController', 'workspaceRegistry', 'sessionProjections', 'rpc', 'sessionRpc'];
+        'sessionController', 'modelController', 'workspaceRegistry', 'sessionProjections', 'rpc', 'sessionRpc'];
       const found = {};
       for (const name of names) {
         try {

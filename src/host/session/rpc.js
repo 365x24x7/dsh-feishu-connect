@@ -158,11 +158,13 @@ export function resolveSessionSeam({ ctx, logger, trace } = {}) {
     const controller = ctx.get('sessionController') ?? null;
     const workspaceController = ctx.get('workspaceController') ?? null;
     const workspaceService = workspaceController ?? ctx.get('workspaceRegistry') ?? null;
+    const modelController = ctx.get('modelController') ?? null;
     return {
       controller,
       workspaceService,
       workspaceController,
       workspaceRegistry: ctx.get('workspaceRegistry') ?? null,
+      modelController,
       // The undocumented sessionRpc function is the last-resort fallback, used only
       // while the controller is absent — its calling convention was never documented,
       // and relying on it is what made this plugin inert the first time.
@@ -194,13 +196,18 @@ export function resolveSessionSeam({ ctx, logger, trace } = {}) {
 
     // Re-resolve on every call - services can appear after activation.
     const current = services();
+    // Each namespace belongs to the service that actually owns it in the running
+    // host. In particular, the model catalogue is NOT a sessionController method
+    // (`session/modelCatalog` does not exist on DSH 0.3.0-rc.5); the same model
+    // list the desktop model picker shows comes from `modelController.catalog()`.
     const service = namespace === 'session' ? current.controller
       : namespace === 'workspace' ? current.workspaceService
-        : null;
+        : namespace === 'model' ? current.modelController
+          : null;
     if (service === null) {
       // While the controller is absent, the undocumented rpc is better than nothing;
       // whichever path answers, the caller surfaces errors either way.
-      if (current.legacyFallback !== null) {
+      if (namespace === 'session' && current.legacyFallback !== null) {
         mark('rpc-fallback', { method: name });
         return await current.legacyFallback(method, params, activeSignal);
       }

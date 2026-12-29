@@ -17,6 +17,7 @@ export const ROUTING_WRITERS = [
   'bind',
   'unbind',
   'bindSession',
+  'selectSession',
   'clearSession',
   'registerWorkspace',
   'addSession',

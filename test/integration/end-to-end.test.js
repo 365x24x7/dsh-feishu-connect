@@ -333,6 +333,25 @@ test('a message in an unbound-then-bound chat creates a session and streams a ca
   assert.equal(card.card.schema, '2.0');
 });
 
+test('a session heals an empty persisted workspace path before creating and reporting', async () => {
+  const { runtime, rest, sessions, routing } = harness();
+  routing.registerWorkspace('ws-1', '');
+  routing.bind('chat-1', null, 'ws-1');
+  assert.equal(routing.workspaces()[0].path, '', 'precondition: the persisted row lost its path');
+
+  await runtime.handleInbound(inbound('hello healed workspace', { messageId: 'om_heal_path' }));
+  await tick();
+
+  const create = sessions.calls.find((call) => call.method === 'create');
+  assert.equal(create.request.cwd, 'D:/work', 'session creation already has the real folder');
+  assert.equal(routing.workspaces()[0].path, 'D:/work', 'the workspace row is repaired');
+
+  sessions.emit('session-1', { type: 'result', done: true, content: 'healed answer' });
+  await tick();
+  assert.match(rest.lastMessage(), /healed answer/);
+  assert.match(rest.lastMessage(), /D:\/work/, 'the answer footer shows the real directory');
+});
+
 test('stream events update the same card instead of sending new ones', async () => {
   const { runtime, rest, sessions } = harness();
   await runtime.handleInbound(inbound('/workspace bind D:/work'));
