@@ -9,7 +9,14 @@
 import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
 
-import { FeishuApiError, cardContent, createRestClient, textContent } from '../../src/host/feishu/rest.js';
+import {
+  FeishuApiError,
+  SUPPORTED_IMAGE_MEDIA_TYPES,
+  cardContent,
+  createRestClient,
+  imageMediaType,
+  textContent,
+} from '../../src/host/feishu/rest.js';
 
 const TOKEN = 't-tenant-abc';
 
@@ -33,6 +40,20 @@ function scripted(replies) {
   };
   return { fetchImpl, calls };
 }
+
+/** A successful binary resource response. */
+function binary(bytes, contentType = '') {
+  const data = Buffer.from(bytes);
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: (name) => (name.toLowerCase() === 'content-type' ? contentType : null) },
+    arrayBuffer: async () => data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength),
+  };
+}
+
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00]);
 
 function client(fetchImpl, options = {}) {
   return createRestClient({
@@ -202,6 +223,17 @@ test('replyText targets the specific message', async () => {
   assert.equal(JSON.parse(calls[1].init.body).msg_type, 'interactive');
 });
 
+test('a reply receipt includes the root and thread Feishu created for it', async () => {
+  const { fetchImpl } = scripted([TOKEN_OK(), response({
+    code: 0,
+    data: { message_id: 'om_reply', root_id: 'om_root', thread_id: 'omt_new' },
+  })]);
+  const rest = client(fetchImpl);
+  const receipt = await rest.replyText('om_root', 'hello', { inThread: true });
+
+  assert.deepEqual(receipt, { messageId: 'om_reply', rootId: 'om_root', threadId: 'omt_new' });
+});
+
 test('sendCard uses msg_type=interactive with the card json', async () => {
   const { fetchImpl, calls } = scripted([TOKEN_OK(), response({ code: 0, data: { message_id: 'om_card' } })]);
   const rest = client(fetchImpl);
@@ -219,6 +251,15 @@ test('updateCard PATCHes the message so the progress card stays one message', as
 
   assert.equal(calls[1].init.method, 'PATCH');
   assert.match(calls[1].url, /\/im\/v1\/messages\/om_card$/);
+});
+
+test('recallMessage deletes only the bot-owned card message', async () => {
+  const { fetchImpl, calls } = scripted([TOKEN_OK(), response({ code: 0, data: {} })]);
+  const rest = client(fetchImpl);
+  await rest.recallMessage('om/card');
+
+  assert.equal(calls[1].init.method, 'DELETE');
+  assert.match(calls[1].url, /\/im\/v1\/messages\/om%2Fcard$/);
 });
 
 test('urgent targets one recipient by open_id', async () => {
@@ -248,6 +289,64 @@ test('uploadImage posts image_type=message', async () => {
   const key = await rest.uploadImage(Buffer.from('png'), 'chart.png');
   assert.equal(key, 'img_x');
   assert.match(calls[1].url, /\/im\/v1\/images$/);
+});
+
+test('image type detection trusts bytes and accepts only DSH raster formats', () => {
+  assert.deepEqual(SUPPORTED_IMAGE_MEDIA_TYPES, ['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+  assert.equal(imageMediaType(PNG, ''), 'image/png');
+  assert.equal(imageMediaType(JPEG, 'application/octet-stream'), 'image/jpeg');
+  assert.equal(imageMediaType(Buffer.from('RIFF0000WEBP'), 'image/png'), 'image/webp');
+  assert.equal(imageMediaType(Buffer.from('GIF89a'), ''), 'image/gif');
+  assert.equal(imageMediaType(Buffer.from('<svg></svg>'), 'image/svg+xml'), '');
+  assert.equal(imageMediaType(Buffer.from('not-an-image'), 'image/png'), 'image/png',
+    'a declared supported type remains usable when no signature is available');
+});
+
+test('getMessageResource reads the documented resources endpoint with encoded ids', async () => {
+  const { fetchImpl, calls } = scripted([TOKEN_OK(), binary(PNG, 'image/png; charset=binary')]);
+  const rest = client(fetchImpl);
+  const resource = await rest.getMessageResource('om/1', 'img key?', 'image');
+
+  assert.equal(
+    calls[1].url,
+    'https://open.feishu.cn/open-apis/im/v1/messages/om%2F1/resources/img%20key%3F?type=image',
+  );
+  assert.equal(calls[1].init.method, 'GET');
+  assert.equal(calls[1].init.headers.authorization, `Bearer ${TOKEN}`);
+  assert.deepEqual([...resource.bytes], [...PNG]);
+  assert.equal(resource.contentType, 'image/png; charset=binary');
+});
+
+test('a binary download refreshes an expired token and retries once', async () => {
+  const { fetchImpl, calls } = scripted([
+    TOKEN_OK(),
+    response({ code: 99991663, msg: 'token expired' }, { status: 401 }),
+    response({ code: 0, tenant_access_token: 't-fresh', expire: 7200 }),
+    binary(PNG, 'image/png'),
+  ]);
+  const rest = client(fetchImpl);
+  const resource = await rest.getMessageResource('om_1', 'img_1', 'image');
+
+  assert.deepEqual([...resource.bytes], [...PNG]);
+  assert.equal(calls.filter((call) => call.url.includes('tenant_access_token')).length, 2);
+  assert.match(calls[3].init.headers.authorization, /Bearer t-fresh/);
+});
+
+test('a missing image resource keeps Feishu’s code and is not retried', async () => {
+  const { fetchImpl, calls } = scripted([
+    TOKEN_OK(),
+    response({ code: 234007, msg: 'resource not found' }, { status: 404 }),
+  ]);
+  const rest = client(fetchImpl);
+  await assert.rejects(() => rest.getMessageResource('om_1', 'img_gone', 'image'), (error) => {
+    assert.ok(error instanceof FeishuApiError);
+    assert.equal(error.code, 234007);
+    assert.equal(error.httpStatus, 404);
+    assert.match(error.message, /resource not found/);
+    assert.match(error.path, /\/resources\/img_gone$/);
+    return true;
+  });
+  assert.equal(calls.length, 2, 'token plus exactly one resource request');
 });
 
 test('verifyCredentials asks for a fresh token and does not leak the secret', async () => {

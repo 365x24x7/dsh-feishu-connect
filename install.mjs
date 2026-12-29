@@ -16,7 +16,10 @@
  * Everything here is idempotent and reversible with `--uninstall`.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync,
+  symlinkSync, unlinkSync, writeFileSync,
+} from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -85,16 +88,36 @@ export function linkPackage(profileDir, source = here) {
   const linkPath = join(scopeDir, 'dsh-feishu');
   mkdirSync(scopeDir, { recursive: true });
 
-  if (existsSync(join(linkPath, 'package.json'))) {
-    try {
-      if (JSON.parse(readFileSync(join(linkPath, 'package.json'), 'utf8')).name === packageName) return false;
-    } catch {
-      /* a broken link is replaced below */
+  let existing = null;
+  try { existing = lstatSync(linkPath); } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  // `realpathSync` reports a Windows junction as its own path; the native variant
+  // resolves it to the checkout it points at.
+  const canonical = (path) => realpathSync.native(path);
+  const target = canonical(source);
+  if (existing !== null) {
+    let current = '';
+    try { current = canonical(linkPath); } catch { /* broken or unreadable link */ }
+    if (current === target) return false;
+    const literal = join(canonical(scopeDir), 'dsh-feishu');
+    const junction = existing.isDirectory()
+      && !existing.isSymbolicLink()
+      && current !== ''
+      && current !== literal;
+    if (existing.isSymbolicLink()) {
+      // Remove the symlink itself; never recurse through it into the previous checkout.
+      unlinkSync(linkPath);
+    } else if (junction) {
+      // Node reports a Windows junction as a directory under lstat. rmdir removes the
+      // reparse point and leaves its target/contents untouched.
+      rmdirSync(linkPath);
+    } else {
+      throw new Error(`cc-connect v2: ${linkPath} is a real directory, not a link; move it aside before installing ${target}`);
     }
-    rmSync(linkPath, { recursive: true, force: true });
   }
   // A junction, not a symlink: Windows symlinks need elevation, junctions do not.
-  symlinkSync(source, linkPath, 'junction');
+  symlinkSync(target, linkPath, 'junction');
   return true;
 }
 

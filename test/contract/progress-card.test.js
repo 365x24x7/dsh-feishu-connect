@@ -218,6 +218,7 @@ test('the rendered card is a schema 2.0 card with v1\'s header', () => {
   const rendered = progress.render(card);
   assert.equal(rendered.schema, '2.0');
   assert.equal(rendered.config.wide_screen_mode, true);
+  assert.equal(rendered.config.update_multi, true);
   // The prompt is NOT in the card: v1's card carried only the state, and the card is a
   // reply inside the turn's topic so the message it belongs to is already visible.
   assert.equal(rendered.header.title.content, 'DSH · 进行中');

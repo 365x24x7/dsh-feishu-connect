@@ -88,12 +88,17 @@ function fakeSessions(options = {}) {
 }
 
 let counter = 0;
-function inbound(text, { chatId = 'chat-1', openId = 'ou_me' } = {}) {
+function inbound(text, { chatId = 'chat-1', openId = 'ou_me', threadId = '', rootId = '', messageId } = {}) {
   counter += 1;
   return {
     event: {
       sender: { sender_id: { open_id: openId } },
-      message: { message_id: `om_${counter}`, chat_id: chatId, chat_type: 'group', content: JSON.stringify({ text }) },
+      message: {
+        message_id: messageId ?? `om_${counter}`, chat_id: chatId, chat_type: 'group',
+        ...(threadId === '' ? {} : { thread_id: threadId }),
+        ...(rootId === '' ? {} : { root_id: rootId, parent_id: rootId }),
+        content: JSON.stringify({ text }),
+      },
     },
   };
 }
@@ -188,8 +193,8 @@ test('/model with no argument lists the catalog and marks the current model', as
 test('/model <n> switches the current session', async () => {
   const { runtime, rest, sessions } = harness();
   await runtime.handleInbound(inbound('/workspace bind D:/work'));
-  await runtime.handleInbound(inbound('go'));
-  await runtime.handleInbound(inbound('/model 2'));
+  await runtime.handleInbound(inbound('go', { messageId: 'om_go_model' }));
+  await runtime.handleInbound(inbound('/model 2', { threadId: 'om_go_model', rootId: 'om_go_model' }));
 
   const call = sessions.calls.find((entry) => entry.method === 'selectModel');
   assert.equal(call.selection.model, 'v4-pro');
@@ -206,8 +211,8 @@ test('/model before any session exists explains how to get one', async () => {
 test('a failed switch reports the host error instead of claiming success', async () => {
   const { runtime, rest } = harness({ selectModelThrows: true });
   await runtime.handleInbound(inbound('/workspace bind D:/work'));
-  await runtime.handleInbound(inbound('go'));
-  await runtime.handleInbound(inbound('/model 1'));
+  await runtime.handleInbound(inbound('go', { messageId: 'om_go_model_fail' }));
+  await runtime.handleInbound(inbound('/model 1', { threadId: 'om_go_model_fail', rootId: 'om_go_model_fail' }));
 
   const reply = rest.lastMessage();
   assert.match(reply, /切换模型失败/);
@@ -230,8 +235,8 @@ test('/reasoning lists the efforts of the current model', async () => {
 test('/reasoning <effort> switches through selectModel', async () => {
   const { runtime, sessions } = harness({ behaviour: { model: 'deepseek/v4' } });
   await runtime.handleInbound(inbound('/workspace bind D:/work'));
-  await runtime.handleInbound(inbound('go'));
-  await runtime.handleInbound(inbound('/reasoning high'));
+  await runtime.handleInbound(inbound('go', { messageId: 'om_go_reasoning' }));
+  await runtime.handleInbound(inbound('/reasoning high', { threadId: 'om_go_reasoning', rootId: 'om_go_reasoning' }));
 
   const call = sessions.calls.find((entry) => entry.method === 'selectModel');
   assert.equal(call.selection.reasoningEffort, 'high');
@@ -242,8 +247,8 @@ test('/reasoning <effort> switches through selectModel', async () => {
 test('/name renames the current session', async () => {
   const { runtime, rest, sessions } = harness();
   await runtime.handleInbound(inbound('/workspace bind D:/work'));
-  await runtime.handleInbound(inbound('go'));
-  await runtime.handleInbound(inbound('/name thesis 章 1'));
+  await runtime.handleInbound(inbound('go', { messageId: 'om_go_name' }));
+  await runtime.handleInbound(inbound('/name thesis 章 1', { threadId: 'om_go_name', rootId: 'om_go_name' }));
 
   const call = sessions.calls.find((entry) => entry.method === 'rename');
   assert.equal(call.title, 'thesis 章 1');

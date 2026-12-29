@@ -83,7 +83,7 @@ export function validateState(raw) {
       throw new Error(`routing: binding ${index} has a non-string session id`);
     }
     const boundAt = Number.isFinite(entry.boundAt) ? entry.boundAt : 0;
-    return { chatId: entry.chatId, topicId, workspaceId: entry.workspaceId, sessionId, boundAt };
+    return { chatId: entry.chatId, topicId, workspaceId: entry.workspaceId, sessionId, boundAt, explicit: entry.explicit === true };
   });
 
   // Duplicate keys would make resolution order-dependent.
@@ -141,9 +141,10 @@ export function createRoutingStore(options = {}) {
       if (existing) {
         existing.workspaceId = workspaceId;
         existing.boundAt = now();
+        existing.explicit = false;
         return { ...existing };
       }
-      const binding = { chatId, topicId: topicId ?? null, workspaceId, sessionId: null, boundAt: now() };
+      const binding = { chatId, topicId: topicId ?? null, workspaceId, sessionId: null, boundAt: now(), explicit: false };
       state.bindings.push(binding);
       return { ...binding };
     },
@@ -194,6 +195,17 @@ export function createRoutingStore(options = {}) {
       const binding = state.bindings.find((entry) => sameKey(entry, topicKey));
       if (binding === undefined) throw new Error(`routing: no binding for chat ${chatId}`);
       binding.sessionId = sessionId;
+      binding.explicit = false;
+      return { ...binding };
+    },
+
+    /** `/switch` is a user's choice; keep it distinct from sessions assigned automatically. */
+    selectSession(chatId, topicId, sessionId) {
+      const topicKey = { chatId, topicId: topicId ?? null };
+      const binding = state.bindings.find((entry) => sameKey(entry, topicKey));
+      if (binding === undefined) throw new Error(`routing: no binding for chat ${chatId}`);
+      binding.sessionId = sessionId;
+      binding.explicit = true;
       return { ...binding };
     },
 
@@ -206,6 +218,7 @@ export function createRoutingStore(options = {}) {
       const binding = state.bindings.find((entry) => sameKey(entry, { chatId, topicId: topicId ?? null }));
       if (binding === undefined) return false;
       binding.sessionId = null;
+      binding.explicit = false;
       return true;
     },
 
@@ -269,7 +282,12 @@ export function createRoutingStore(options = {}) {
     resolveDeliveryForSession(sessionId) {
       const workspace = workspaceOfSession(sessionId);
       if (workspace === null) return null;
-      const candidates = state.bindings.filter((entry) => entry.workspaceId === workspace.id);
+      const inWorkspace = state.bindings.filter((entry) => entry.workspaceId === workspace.id);
+      // A session can be explicitly attached to several conversations. Prefer the
+      // bindings that actually name this session; only otherwise fall back to the
+      // workspace's unowned/group conversations (desktop sessions have no Feishu row).
+      const owned = inWorkspace.filter((entry) => entry.sessionId === sessionId);
+      const candidates = owned.length > 0 ? owned : inWorkspace;
       if (candidates.length === 0) return null;
       candidates.sort((a, b) => (
         specificity(b) - specificity(a) || (b.boundAt ?? 0) - (a.boundAt ?? 0)

@@ -34,6 +34,8 @@ test('a single question is titled with v1\'s heading and a numbered option list'
   });
   assert.equal(card.schema, undefined, 'v1 wire form: no schema field');
   assert.equal(card.config.wide_screen_mode, true);
+  assert.equal(card.config.update_multi, true,
+    'the card is later PATCHed in place and every group member must see the result');
   assert.equal(card.header.template, 'violet');
   const body = cardText(card);
   assert.match(body, /\*\*用哪个方案？\*\*/);

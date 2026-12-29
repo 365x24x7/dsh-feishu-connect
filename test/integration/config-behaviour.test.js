@@ -74,16 +74,17 @@ function fakeSessions() {
 
 let counter = 0;
 
-function inbound(text, { chatId = 'chat-1', chatType = 'group', threadId = '', mentions = [], openId = 'ou_me' } = {}) {
+function inbound(text, { chatId = 'chat-1', chatType = 'group', threadId = '', rootId = '', mentions = [], openId = 'ou_me', messageId } = {}) {
   counter += 1;
   return {
     event: {
       sender: { sender_id: { open_id: openId } },
       message: {
-        message_id: `om_${counter}`,
+        message_id: messageId ?? `om_${counter}`,
         chat_id: chatId,
         chat_type: chatType,
         ...(threadId === '' ? {} : { thread_id: threadId }),
+        ...(rootId === '' ? {} : { root_id: rootId, parent_id: rootId }),
         ...(mentions.length === 0 ? {} : { mentions }),
         content: JSON.stringify({ text }),
       },
@@ -262,8 +263,10 @@ test('a rate limit of zero disables the limit', async () => {
 
 test('queue depth refuses a turn when too many are running', async () => {
   const { runtime, rest } = harness({ behaviour: { queueMaxDepth: 1 } });
-  await runtime.handleInbound(inbound('first'));
-  const second = await runtime.handleInbound(inbound('second'));
+  await runtime.handleInbound(inbound('first', { messageId: 'om_queue_first' }));
+  const second = await runtime.handleInbound(inbound('second', {
+    threadId: 'om_queue_first', rootId: 'om_queue_first',
+  }));
   assert.equal(second.reason, 'queue-full');
   assert.match(rest.lastMessage(), /队列上限/);
 });

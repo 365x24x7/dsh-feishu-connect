@@ -125,7 +125,9 @@ function backButton() {
  */
 function card(title, template, elements) {
   return {
-    config: { wide_screen_mode: true },
+    // Archive-confirm cards are replaced in place after the click. Feishu requires
+    // `update_multi` on both sides of that PATCH for group members to see the change.
+    config: { wide_screen_mode: true, update_multi: true },
     header: { title: { tag: 'plain_text', content: String(title) }, template },
     elements: elements.filter((element) => element !== undefined && element !== null),
   };

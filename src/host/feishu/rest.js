@@ -28,6 +28,41 @@ const TOKEN_INVALID_CODES = new Set([99991661, 99991663, 99991668]);
 const RATE_LIMIT_CODE = 99991400;
 const HTTP_RATE_LIMIT = 429;
 
+/** The raster formats the DSH prompt attachment contract accepts. */
+export const SUPPORTED_IMAGE_MEDIA_TYPES = Object.freeze([
+  'image/png', 'image/jpeg', 'image/webp', 'image/gif',
+]);
+
+/**
+ * Resolve the image type from its bytes first, then from the response header.
+ *
+ * Feishu returns the resource with a MIME type, but an intermediary can omit it or
+ * append parameters. The file signature is stable, and checking it first also stops
+ * an `image/bmp` or an HTML error page from being advertised as a supported image.
+ * An unrecognised result returns an empty string: the caller must refuse it rather
+ * than guessing `image/png`, which would turn a useful error into a failed prompt.
+ *
+ * @param {Uint8Array} bytes
+ * @param {string} [contentType]
+ * @returns {string} one of {@link SUPPORTED_IMAGE_MEDIA_TYPES}, or ''
+ */
+export function imageMediaType(bytes, contentType = '') {
+  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes ?? []);
+  const at = (start, end) => String.fromCharCode(...data.slice(start, end));
+  if (data.length >= 8
+    && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47
+    && data[4] === 0x0d && data[5] === 0x0a && data[6] === 0x1a && data[7] === 0x0a) {
+    return 'image/png';
+  }
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'image/jpeg';
+  if (data.length >= 6 && (at(0, 6) === 'GIF87a' || at(0, 6) === 'GIF89a')) return 'image/gif';
+  if (data.length >= 12 && at(0, 4) === 'RIFF' && at(8, 12) === 'WEBP') return 'image/webp';
+
+  const declared = String(contentType ?? '').split(';')[0].trim().toLowerCase();
+  if (declared === 'image/jpg' || declared === 'image/pjpeg') return 'image/jpeg';
+  return SUPPORTED_IMAGE_MEDIA_TYPES.includes(declared) ? declared : '';
+}
+
 /** Errors worth retrying. Anything else is a payload bug. */
 export class FeishuApiError extends Error {
   constructor(path, code, message, { httpStatus } = {}) {
@@ -57,6 +92,16 @@ export function textContent(text) {
  */
 export function cardContent(card) {
   return JSON.stringify(card);
+}
+
+/** The message fields Feishu returns from a reply, including the topic it joined. */
+function replyReceipt(body) {
+  const data = body?.data ?? {};
+  return {
+    messageId: String(data.message_id ?? ''),
+    threadId: String(data.thread_id ?? ''),
+    rootId: String(data.root_id ?? ''),
+  };
 }
 
 /**
@@ -130,7 +175,7 @@ export function createRestClient(options) {
    * One raw request. Returns the parsed body; throws {@link FeishuApiError} on a
    * non-zero Feishu code so callers never have to check `body.code` themselves.
    */
-  async function request(path, { method = 'GET', body, query, tokenOverride, form } = {}) {
+  async function request(path, { method = 'GET', body, query, tokenOverride, form, binary = false } = {}) {
     const url = new URL(`${domain}${OPEN_API}${path}`);
     for (const [key, value] of Object.entries(query ?? {})) {
       if (value !== undefined) url.searchParams.set(key, String(value));
@@ -146,12 +191,18 @@ export function createRestClient(options) {
     }
 
     const response = await fetchImpl(url.toString(), { method, headers, body: payload });
+    if (binary && response.ok) {
+      return {
+        bytes: new Uint8Array(await response.arrayBuffer()),
+        contentType: response.headers.get('content-type') ?? '',
+      };
+    }
     const text = await response.text();
     let parsed = {};
     if (text !== '') {
       try { parsed = JSON.parse(text); } catch { parsed = {}; }
     }
-    const code = typeof parsed?.code === 'number' ? parsed.code : 0;
+    const code = typeof parsed?.code === 'number' ? parsed.code : (response.ok ? 0 : response.status);
     if (!response.ok || code !== 0) {
       throw new FeishuApiError(path, code, parsed?.msg ?? `http ${response.status}`, { httpStatus: response.status });
     }
@@ -414,7 +465,7 @@ export function createRestClient(options) {
           ...(options.inThread === true ? { reply_in_thread: true } : {}),
         },
       });
-      return { messageId: body?.data?.message_id ?? '' };
+      return replyReceipt(body);
     },
 
     /**
@@ -444,7 +495,7 @@ export function createRestClient(options) {
           ...(options.inThread === true ? { reply_in_thread: true } : {}),
         },
       });
-      return { messageId: body?.data?.message_id ?? '' };
+      return replyReceipt(body);
     },
 
     /**
@@ -469,6 +520,21 @@ export function createRestClient(options) {
      */
     async updateCard(messageId, card) {
       await call(`/im/v1/messages/${messageId}`, { method: 'PATCH', body: { content: cardContent(card) } });
+    },
+
+    /**
+     * Recall one of this bot's own messages.
+     *
+     * Needed only for cards posted before `update_multi` was enabled: Feishu cannot
+     * retroactively make those cards shared, so an in-place PATCH is invisible to
+     * group members. A fresh shared card replaces them; the old one must be recalled.
+     */
+    async recallMessage(messageId) {
+      if (typeof messageId !== 'string' || messageId === '') {
+        throw new Error('feishu: recall needs a message id');
+      }
+      await call(`/im/v1/messages/${encodeURIComponent(messageId)}`, { method: 'DELETE' });
+      return { messageId };
     },
 
     /**
@@ -533,7 +599,7 @@ export function createRestClient(options) {
           ...(options.inThread === true ? { reply_in_thread: true } : {}),
         },
       });
-      return { messageId: body?.data?.message_id ?? '' };
+      return replyReceipt(body);
     },
 
     /**
@@ -563,18 +629,14 @@ export function createRestClient(options) {
      * @returns {Promise<{bytes: Uint8Array, contentType: string}>}
      */
     async getMessageResource(messageId, fileKey, type = 'image') {
-      const url = new URL(`${domain}${OPEN_API}/im/v1/messages/${encodeURIComponent(messageId)}/${encodeURIComponent(fileKey)}`);
-      url.searchParams.set('type', type);
-      const response = await fetchImpl(url.toString(), {
-        method: 'GET',
-        headers: { authorization: `Bearer ${await currentToken()}` },
-      });
-      if (!response.ok) {
-        throw new FeishuApiError(`/im/v1/messages/{id}/${type}`, response.status, `http ${response.status}`,
-          { httpStatus: response.status });
+      if (typeof messageId !== 'string' || messageId === '' || typeof fileKey !== 'string' || fileKey === '') {
+        throw new Error('feishu: a message resource needs both its message id and file key');
       }
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      return { bytes, contentType: response.headers.get('content-type') ?? '' };
+      const path = `/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(fileKey)}`;
+      // Downloads return the bytes themselves, not the usual `{code,data}` envelope. The
+      // ordinary request path would try to JSON-parse them; a separate binary flag keeps
+      // the same token refresh and retry policy without corrupting the response.
+      return call(path, { method: 'GET', query: { type }, binary: true });
     },
 
     /**

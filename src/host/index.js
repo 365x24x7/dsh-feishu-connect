@@ -290,6 +290,20 @@ export function createRuntime(options = {}) {
       // The host's session object carries no title (it is a projection), so the bridge asks
       // for it instead of printing the session id.
       sessionTitle: (sessionId) => titles.get(sessionId),
+      // A question/approval is about to be appended below the progress card. Freeze
+      // that card first; the runtime puts a fresh one at the tail once the agent resumes.
+      beforeCardPost: async (sessionId, kind) => {
+        if (orchestrator !== null && typeof orchestrator.noteInteractionPosting === 'function') {
+          await orchestrator.noteInteractionPosting(sessionId, kind);
+        }
+      },
+      // A session can own an older topic as well as the one a top-level message just
+      // opened. An interaction belongs to the topic of the turn that raised it.
+      activeDelivery: (sessionId) => (
+        orchestrator !== null && typeof orchestrator.deliveryForActiveTurn === 'function'
+          ? orchestrator.deliveryForActiveTurn(sessionId)
+          : null
+      ),
       // 静默时段内不把审批/提问卡推进群里（v1 的 desktop_bridge 就是这么做的）。
       quiet,
       // `waitSeconds > 0` is v1's 不限时-off switch and overrides both windows.

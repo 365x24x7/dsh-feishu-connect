@@ -171,6 +171,19 @@ test('within one workspace a topic binding wins over the chat binding', () => {
   assert.equal(target.topicId, 'topic-7', 'the specific conversation is preferred');
 });
 
+test('a session-attached conversation wins over another session in the same workspace', () => {
+  const routing = store();
+  routing.addSession('ws-1', 'D:/work', 'session-1');
+  routing.addSession('ws-1', 'D:/work', 'session-2');
+  routing.bind('chat-1', null, 'ws-1');
+  routing.bindSession('chat-1', null, 'session-2');
+  routing.bind('chat-2', null, 'ws-1');
+  routing.bindSession('chat-2', null, 'session-1');
+
+  const target = routing.resolveDeliveryForSession('session-1');
+  assert.equal(target.chatId, 'chat-2', 'never another session\'s attached conversation');
+});
+
 test('two chats on one workspace resolve to the most recently bound', () => {
   let clock = 1;
   const routing = createRoutingStore({ now: () => clock });

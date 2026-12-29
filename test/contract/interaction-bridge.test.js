@@ -95,6 +95,7 @@ test('approval: the Feishu card is v1-shaped and carries allow/deny with this id
   // degraded every approval to plain text).
   assert.equal(card.schema, undefined);
   assert.equal(card.config.wide_screen_mode, true);
+  assert.equal(card.config.update_multi, true);
   assert.match(card.header.title.content, /工具待授权/);
   assert.match(card.header.title.content, /Bash/, 'the tool name is in the title');
 
@@ -666,6 +667,50 @@ test('question: a single question submits as soon as the option is clicked', asy
   assert.equal(patch.card.elements.some((element) => element.tag === 'action'), false, 'no buttons left');
 });
 
+test('question: the click result carries a collapsed card for the callback ACK', async () => {
+  const { rest, bridge } = setup();
+  const pending = bridge.onQuestions({
+    agent: { session: { id: 'session-1' } },
+    wait: { callId: 'q-call-ack' },
+    questions: [{ id: 'q1', question: '继续吗？', options: [{ label: '是' }] }],
+  }, desktopSilent);
+  await new Promise((resolve) => setImmediate(resolve));
+  const callback = rest.sent[0].card.elements.find((element) => element.tag === 'action').actions[0].value.callback;
+
+  const result = await bridge.handleCardAction({
+    context: { open_chat_id: 'oc_chat', open_message_id: 'msg-1' },
+    action: { value: { callback } },
+  });
+
+  assert.ok(result.card, 'the callback response carries the replacement card');
+  assert.equal(result.card.header.title.content, '✅ 已提交');
+  assert.equal(result.card.elements.some((element) => element.tag === 'action'), false);
+  await pending;
+});
+
+test('question: the runtime is asked to freeze its progress card before the question is posted', async () => {
+  const pauses = [];
+  const { rest, bridge } = setup({
+    bridge: {
+      beforeCardPost: async (sessionId, kind) => { pauses.push([sessionId, kind]); },
+    },
+  });
+  const pending = bridge.onQuestions({
+    agent: { session: { id: 'session-1' } },
+    wait: { callId: 'q-call-pause' },
+    questions: [{ id: 'q1', question: '继续吗？', options: [{ label: '是' }] }],
+  }, desktopSilent);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(pauses, [['session-1', 'question']]);
+  assert.ok(rest.sent[0].card);
+  assert.equal(rest.sent[0].card.config.update_multi, true);
+  await bridge.handleCardAction({
+    action: { value: { callback: rest.sent[0].card.elements.find((e) => e.tag === 'action').actions[0].value.callback } },
+  });
+  await pending;
+});
+
 test('question: a batch asks every question, then requires the summary submit', async () => {
   const { rest, bridge } = setup();
   const request = {
@@ -969,6 +1014,23 @@ function topicRouting() {
     bindings() { return []; },
   };
 }
+
+test('topic: the live Feishu turn wins over an older topic bound to the same session', async () => {
+  const { bridge } = setup({
+    routing: fakeRouting({ chatId: 'oc_old_chat' }),
+    bridge: {
+      activeDelivery: async () => ({
+        chatId: 'oc_current_chat',
+        rootId: 'om_current_root',
+        workspaceId: 'ws-1',
+      }),
+    },
+  });
+
+  const target = await bridge.deliveryForSession('session-1', 'same session, new topic');
+  assert.equal(target.chatId, 'oc_current_chat');
+  assert.equal(target.rootId, 'om_current_root');
+});
 
 test('topic: an approval card is a reply INTO the topic (reply_in_thread), not a quote', async () => {
   const { rest, bridge } = setup({ routing: topicRouting() });

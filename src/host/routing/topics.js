@@ -171,3 +171,131 @@ export function seedTopicOwnersFromRoots(state) {
   }
   return added;
 }
+
+/**
+ * Apply explicit, operator-approved repairs to existing topic bindings.
+ *
+ * This is for damage already written by an older runtime, not for normal routing:
+ * a caller must name the topic, root, old session and replacement session. The
+ * operation only touches that exact binding, and refuses if a newer automatic or
+ * manual choice has changed it to something other than the named old/target session.
+ * Repeating the same repair returns zero changes.
+ *
+ * @param {object} state state.json contents
+ * @param {{chatId: string, threadId: string, rootId: string, fromSessionId: string,
+ *          toSessionId: string, ts?: number}[]} repairs
+ * @param {number} [now]
+ * @returns {number} number of fields changed
+ */
+export function applyTopicRepairs(state, repairs, now = Date.now()) {
+  if (!isObject(state) || !Array.isArray(repairs)) return 0;
+  let changed = 0;
+  for (const repair of repairs) {
+    if (!isObject(repair)) continue;
+    const chatId = String(repair.chatId ?? '');
+    const threadId = String(repair.threadId ?? '');
+    const rootId = String(repair.rootId ?? '');
+    const fromSessionId = String(repair.fromSessionId ?? '');
+    const toSessionId = String(repair.toSessionId ?? '');
+    if (chatId === '' || threadId === '' || rootId === ''
+      || fromSessionId === '' || toSessionId === '' || fromSessionId === toSessionId) continue;
+    if (!isObject(state.routing) || !Array.isArray(state.routing.bindings)) continue;
+    const binding = state.routing.bindings.find((entry) => (
+      entry.chatId === chatId && entry.topicId === threadId
+    ));
+    if (binding === undefined) continue;
+    if (binding.sessionId !== fromSessionId && binding.sessionId !== toSessionId) continue;
+
+    const bucket = isObject(state.topicOwners?.[chatId]) ? state.topicOwners[chatId] : null;
+    const aliases = [[`r:${rootId}`, { rootId }], [`t:${threadId}`, { threadId }]];
+    if (bucket !== null && aliases.some(([key]) => {
+      const owner = bucket[key];
+      return owner !== undefined
+        && owner.sessionId !== fromSessionId
+        && owner.sessionId !== toSessionId;
+    })) continue;
+    const at = Number.isFinite(repair.ts) ? repair.ts : now;
+
+    if (binding.sessionId !== toSessionId) {
+      binding.sessionId = toSessionId;
+      changed += 1;
+    }
+    if (!isObject(state.topicOwners)) state.topicOwners = {};
+    if (!isObject(state.topicOwners[chatId])) state.topicOwners[chatId] = {};
+    const owners = state.topicOwners[chatId];
+    for (const [key, extra] of aliases) {
+      const existing = owners[key];
+      if (existing?.sessionId === toSessionId
+        && existing.rootId === rootId && existing.threadId === threadId) continue;
+      owners[key] = { ...(existing ?? {}), sessionId: toSessionId, ts: at, rootId, threadId, ...extra };
+      changed += 1;
+    }
+
+    if (!isObject(state.topicRoots)) state.topicRoots = {};
+    const keep = `${chatId}|${toSessionId}`;
+    for (const [key, entry] of Object.entries(state.topicRoots)) {
+      if (key !== keep && entry?.rootId === rootId) {
+        delete state.topicRoots[key];
+        changed += 1;
+      }
+    }
+    if (state.topicRoots[keep]?.rootId !== rootId) {
+      state.topicRoots[keep] = { ...(state.topicRoots[keep] ?? {}), rootId, ts: at, titled: false };
+      changed += 1;
+    }
+  }
+  return changed;
+}
+
+/**
+ * Detach explicitly named topics which were assigned by the old top-level-message
+ * behaviour, and discard that behaviour's automatic chat-level session. These are
+ * maintenance actions from an operator, not a heuristic applied at runtime.
+ */
+export function applyTopicCleanup(state, actions, now = Date.now()) {
+  if (!isObject(state) || !Array.isArray(actions)) return 0;
+  let changed = 0;
+  for (const action of actions) {
+    if (!isObject(action)) continue;
+    const chatId = String(action.chatId ?? '');
+    if (chatId === '') continue;
+    if (action.action === 'detach-topic') {
+      const threadId = String(action.threadId ?? '');
+      const rootId = String(action.rootId ?? '');
+      const bucket = state.topicOwners?.[chatId];
+      for (const key of [`t:${threadId}`, `r:${rootId}`]) {
+        if (key.length > 2 && isObject(bucket) && bucket[key] !== undefined) {
+          delete bucket[key];
+          changed += 1;
+        }
+      }
+      if (threadId !== '' && Array.isArray(state.routing?.bindings)) {
+        const before = state.routing.bindings.length;
+        state.routing.bindings = state.routing.bindings.filter((entry) => !(
+          entry.chatId === chatId && entry.topicId === threadId
+        ));
+        changed += before - state.routing.bindings.length;
+      }
+      if (rootId !== '' && isObject(state.topicRoots)) {
+        for (const [key, entry] of Object.entries(state.topicRoots)) {
+          if (key.startsWith(`${chatId}|`) && entry?.rootId === rootId) {
+            delete state.topicRoots[key];
+            changed += 1;
+          }
+        }
+      }
+    } else if (action.action === 'clear-chat-session') {
+      const binding = (state.routing?.bindings ?? []).find((entry) => (
+        entry.chatId === chatId && entry.topicId === null
+      ));
+      const expected = String(action.expectedSessionId ?? '');
+      if (binding !== undefined && binding.sessionId !== null
+        && (expected === '' || binding.sessionId === expected)) {
+        binding.sessionId = null;
+        binding.explicit = false;
+        changed += 1;
+      }
+    }
+  }
+  return changed;
+}

@@ -42,7 +42,7 @@ function message(text, { chatId = CHAT, threadId = THREAD, rootId = ROOT } = {})
   };
 }
 
-function fixture({ state = emptyState(), sessionList = [] } = {}) {
+function fixture({ state = emptyState(), sessionList = [], behaviour = {} } = {}) {
   const calls = { create: [], prompt: [], follow: [], sent: [] };
   const following = new Set();
   let next = 0;
@@ -65,12 +65,18 @@ function fixture({ state = emptyState(), sessionList = [] } = {}) {
     async sendText(chatId, text) { calls.sent.push({ kind: 'text', chatId, text }); return { messageId: 'om_sent' }; },
     async replyText(messageId, text, options = {}) {
       calls.sent.push({ kind: 'reply', messageId, text, inThread: options.inThread === true });
-      return { messageId: 'om_reply' };
+      return {
+        messageId: 'om_reply',
+        ...(options.inThread === true ? { rootId: messageId, threadId: 'omt_reply_text' } : {}),
+      };
     },
     async sendCard(chatId, card) { calls.sent.push({ kind: 'card', chatId, card }); return { messageId: 'om_card' }; },
     async replyCard(messageId, card, options = {}) {
       calls.sent.push({ kind: 'reply-card', messageId, card, inThread: options.inThread === true });
-      return { messageId: 'om_reply_card' };
+      return {
+        messageId: 'om_reply_card',
+        ...(options.inThread === true ? { rootId: messageId, threadId: 'omt_reply_card' } : {}),
+      };
     },
     async updateCard() {},
   };
@@ -96,9 +102,9 @@ function fixture({ state = emptyState(), sessionList = [] } = {}) {
     progress: {
       create: () => ({ sessionId: '' }),
       apply: () => false,
-      takeDirty: () => false,
+      takeDirty: () => true,
       cancel() {},
-      render: () => ({}),
+      render: () => ({ header: { title: { tag: 'plain_text', content: 'progress' } }, elements: [] }),
     },
     bridge,
     logger: { info() {}, warn() {}, error() {} },
@@ -108,6 +114,7 @@ function fixture({ state = emptyState(), sessionList = [] } = {}) {
     behaviour: {
       groupOnly: false, groupReplyAll: true, replyToTrigger: true, replyInThread: true,
       threadIsolation: true,
+      ...behaviour,
     },
   });
   return { runtime, calls, routing, stateStore, state, saves: () => saves, bridgeInput: () => bridgeInput };
@@ -122,6 +129,65 @@ test('normalizeInbound keeps both ids Feishu uses for a topic', () => {
   const inbound = normalizeInbound(message('你好'));
   assert.equal(inbound.threadId, THREAD);
   assert.equal(inbound.rootId, ROOT);
+});
+
+test('the first threaded reply to a top-level message gives that new topic to the same session', async () => {
+  const f = fixture();
+  // A workspace row with no session is what the first top-level message meets.
+  f.routing.clearSession(CHAT, null);
+  const opening = message('开始一个新话题', { threadId: '', rootId: '' });
+  const rootId = opening.event.message.message_id;
+  const first = await f.runtime.handleInbound(opening);
+
+  assert.equal(first.kind, 'prompt');
+  assert.equal(first.route, 'topic-new', 'a top-level prompt opens its own topic and session');
+  assert.equal(f.calls.create.length, 1);
+  assert.equal(f.state.topicOwners[CHAT][`r:${rootId}`]?.sessionId, first.sessionId);
+  assert.equal(f.state.topicOwners[CHAT]['t:omt_reply_card']?.sessionId, first.sessionId,
+    'the thread id returned by the reply is remembered too');
+  assert.equal(f.state.topicRoots[`${CHAT}|${first.sessionId}`]?.rootId, rootId,
+    'interaction cards can find the real topic root');
+
+  // Restart from the same persisted state before the user continues in the new topic.
+  const restarted = fixture({ state: f.state });
+  const follow = await restarted.runtime.handleInbound(message('同话题继续', {
+    threadId: 'omt_reply_card',
+    rootId,
+  }));
+  assert.equal(follow.kind, 'prompt');
+  assert.equal(follow.route, 'owner');
+  assert.equal(follow.sessionId, first.sessionId);
+  assert.equal(restarted.calls.create.length, 0, 'the topic must not fork a second session');
+  assert.equal(restarted.calls.prompt.at(-1).sessionId, first.sessionId);
+});
+
+test('a text reply that opens a topic records the current chat session', async () => {
+  const f = fixture();
+  const opening = message('/whoami', { threadId: '', rootId: '' });
+  const rootId = opening.event.message.message_id;
+  const result = await f.runtime.handleInbound(opening);
+
+  assert.equal(result.kind, 'command');
+  assert.equal(f.state.topicOwners[CHAT][`r:${rootId}`]?.sessionId, GROUP_SESSION);
+  assert.equal(f.state.topicOwners[CHAT]['t:omt_reply_text']?.sessionId, GROUP_SESSION);
+  assert.equal(f.state.topicRoots[`${CHAT}|${GROUP_SESSION}`]?.rootId, rootId);
+
+  const follow = await f.runtime.handleInbound(message('同一话题继续', {
+    threadId: 'omt_reply_text',
+    rootId,
+  }));
+  assert.equal(follow.route, 'owner');
+  assert.equal(follow.sessionId, GROUP_SESSION);
+  assert.equal(f.calls.create.length, 0);
+});
+
+test('an unthreaded reply does not claim a topic which was never created', async () => {
+  const f = fixture({ behaviour: { replyInThread: false } });
+  const result = await f.runtime.handleInbound(message('只回复到群时间线', { threadId: '', rootId: '' }));
+
+  assert.equal(result.kind, 'prompt');
+  assert.equal(f.calls.sent.some((entry) => entry.inThread === true), false);
+  assert.deepEqual(f.state.topicOwners?.[CHAT] ?? {}, {}, 'no topic alias was written');
 });
 
 test('text in a desktop-owned topic reaches that desktop session, not the group session', async () => {

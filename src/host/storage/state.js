@@ -28,7 +28,9 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-import { normaliseTopicOwners, pruneTopicOwners, seedTopicOwnersFromRoots } from '../routing/topics.js';
+import {
+  applyTopicCleanup, applyTopicRepairs, normaliseTopicOwners, pruneTopicOwners, seedTopicOwnersFromRoots,
+} from '../routing/topics.js';
 
 export const STATE_VERSION = 1;
 export const STATE_FILE = 'state.json';
@@ -250,6 +252,26 @@ export function createStateStore(options = {}) {
     timer.unref?.();
   };
 
+  // A running process flushes its in-memory state during shutdown, which would
+  // overwrite an offline correction made while it was still alive. An operator can
+  // therefore leave an explicit repair journal beside state.json; the next boot
+  // applies it to the freshly loaded object, persists it, and consumes the journal
+  // before anything can route a message through the old mapping.
+  let topicRepairs = 0;
+  const journalPath = join(paths.directory, 'pending-topic-repair.json');
+  if (existsSync(journalPath)) {
+    try {
+      const journal = JSON.parse(readFileSync(journalPath, 'utf8'));
+      topicRepairs = applyTopicRepairs(state, journal?.repairs, now());
+      topicRepairs += applyTopicCleanup(state, journal?.cleanup, now());
+      if (topicRepairs === 0 || flush()) {
+        renameSync(journalPath, `${journalPath}.applied-${now()}`);
+      }
+    } catch (error) {
+      load.error = `topic repair journal ignored: ${error?.message ?? error}`;
+    }
+  }
+
   return {
     state,
     path: paths.file,
@@ -257,6 +279,8 @@ export function createStateStore(options = {}) {
     sweptAtStart,
     /** True while a write is pending, so `stop()` knows to flush. */
     get pending() { return saving; },
+    /** Number of persisted fields fixed from the one-shot repair journal. */
+    topicRepairs,
     scheduleSave,
     flush,
     /** Run the TTL sweep now (called on start and on idle ticks). */

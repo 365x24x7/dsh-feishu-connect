@@ -199,7 +199,8 @@ test('every command card uses the legacy v1 envelope and never mixes schema 2.0 
     assert.equal('schema' in card, false, 'no schema: 2.0 root on an action card');
     assert.equal('body' in card, false, '2.0 body would pair with the forbidden action rows');
     assert.ok(Array.isArray(card.elements), 'v1 cards put elements at the root');
-    assert.equal(card.config.update_multi, undefined, 'command cards are replies, not in-place edits');
+    assert.equal(card.config.update_multi, true,
+      'a later PATCH (archive confirmation) is only visible to group members on a shared card');
     assert.match(card.header.title.content, /^[\s\S]+$/);
   }
 

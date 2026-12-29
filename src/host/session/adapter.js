@@ -282,23 +282,31 @@ export function createSessionAdapter(options) {
     /**
      * Send one user turn.
      *
-     * `text` is either a plain string or `{text, image?}` where `image` is
+     * `text` is either a plain string or `{text, images?, image?}` where each image is
      * `{base64, mediaType, name}` — an image the user sent in Feishu. The host's
      * `session/prompt` contract carries `content: [{type:'image', mediaType, data,
-     * name}, …]` next to the text part, so no extra upload step is needed.
+     * name}, …]` next to the text part, so no extra upload step is needed. The old
+     * singular `image` remains accepted for callers that predate rich-text batches.
      *
      * @param {string} sessionId
-     * @param {string|{text: string, image?: {base64: string, mediaType: string, name?: string}}} text
+     * @param {string|{text: string, images?: {base64: string, mediaType: string, name?: string}[],
+     *          image?: {base64: string, mediaType: string, name?: string}}} text
      */
     async sendInput(sessionId, text) {
       const prompt = typeof text === 'string' ? { text } : text;
       const body = typeof prompt.text === 'string' ? prompt.text.trim() : '';
-      const image = prompt.image;
-      if (body === '' && (image === undefined || image === null || image.base64 === undefined || image.base64 === '')) {
+      const images = Array.isArray(prompt.images)
+        ? prompt.images
+        : (prompt.image === undefined || prompt.image === null ? [] : [prompt.image]);
+      const valid = images.filter((image) => image !== null
+        && typeof image === 'object'
+        && typeof image.base64 === 'string'
+        && image.base64 !== '');
+      if (body === '' && valid.length === 0) {
         throw new Error('dsh: refusing to send an empty prompt');
       }
       const content = [];
-      if (image !== undefined && image !== null && typeof image.base64 === 'string' && image.base64 !== '') {
+      for (const image of valid) {
         content.push({
           type: 'image',
           mediaType: typeof image.mediaType === 'string' && image.mediaType !== '' ? image.mediaType : 'image/png',

@@ -133,6 +133,7 @@ function message(text, opts = {}) {
         chat_id: opts.chatId ?? 'chat-1',
         chat_type: 'group',
         thread_id: opts.threadId ?? '',
+        ...(opts.rootId === undefined ? {} : { root_id: opts.rootId }),
         content: JSON.stringify({ text }),
       },
     },
@@ -153,8 +154,8 @@ function click(callback, chatId = 'chat-1') {
 test('/stop cancels the live turn, like v1 (it used to redirect to /cancel)', async () => {
   const { runtime, rest, sessions } = harness();
   await runtime.handleInbound(message('/workspace bind D:/work/cc-work'));
-  await runtime.handleInbound(message('跑一个长任务'));
-  await runtime.handleInbound(message('/stop'));
+  await runtime.handleInbound(message('跑一个长任务', { messageId: 'om_long_job' }));
+  await runtime.handleInbound(message('/stop', { threadId: 'omt_long_job', rootId: 'om_long_job' }));
 
   assert.equal(sessions.calls.filter((call) => call.method === 'cancel').length, 1);
   assert.match(rest.texts().join('\n'), /已取消/);
@@ -173,8 +174,8 @@ test('/switch accepts the title the user sees in /list', async () => {
 test('/model switch 2 works like /model 2', async () => {
   const { runtime, sessions } = harness();
   await runtime.handleInbound(message('/workspace bind D:/work/cc-work'));
-  await runtime.handleInbound(message('go'));
-  await runtime.handleInbound(message('/model switch 2'));
+  await runtime.handleInbound(message('go', { messageId: 'om_go_model' }));
+  await runtime.handleInbound(message('/model switch 2', { threadId: 'omt_go_model', rootId: 'om_go_model' }));
 
   const call = sessions.calls.find((entry) => entry.method === 'selectModel');
   assert.equal(call.selection.model, 'v4-pro');
@@ -268,6 +269,11 @@ test('the confirmation click archives the session and says it is reversible', as
   assert.equal(archived.sessionId, SESSIONS[1].id);
   assert.match(rest.lastMessage(), /已归档「cc-work」/);
   assert.match(rest.lastMessage(), /在 DSH 桌面里可以恢复/);
+  const patches = rest.sent.filter((entry) => entry.kind === 'patch');
+  assert.equal(patches[0].messageId, 'om_card_source');
+  assert.match(patches[0].card.header.title.content, /正在归档/);
+  assert.match(patches.at(-1).card.header.title.content, /已归档/);
+  assert.deepEqual(cardCallbacks(patches.at(-1).card), [], 'the clicked confirmation has no button left');
 });
 
 test('archiving a running session offers 「先取消再归档」', async () => {
@@ -278,8 +284,24 @@ test('archiving a running session offers 「先取消再归档」', async () => 
 
   assert.equal(result.kind, 'archive-active');
   assert.match(rest.lastMessage(), /取消/);
+  const retired = rest.sent.filter((entry) => entry.kind === 'patch').at(-1).card;
+  assert.match(retired.header.title.content, /仍在运行/);
+  assert.deepEqual(cardCallbacks(retired), [], 'the original dangerous confirmation is retired');
   const followUp = rest.sent.filter((entry) => entry.card !== undefined).at(-1).card;
   assert.ok(cardCallbacks(followUp).includes('ccdel:x1'), 'one click cancels and then archives');
+});
+
+test('a repeated archive click cannot archive the session twice', async () => {
+  const { runtime, sessions } = harness();
+  await runtime.handleInbound(message('/switch 论文第三章'));
+  await runtime.handleInbound(message('/delete 1'));
+
+  const first = await runtime.handleCardAction(click('ccdel:1'));
+  const second = await runtime.handleCardAction(click('ccdel:1'));
+
+  assert.equal(first.kind, 'archived');
+  assert.equal(second.kind, 'archive-duplicate');
+  assert.equal(sessions.calls.filter((call) => call.method === 'archive').length, 1);
 });
 
 test('the cancel-then-archive click stops the session first', async () => {

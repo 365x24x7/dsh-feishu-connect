@@ -29,7 +29,10 @@ function clip(text, limit) {
 /** v1's card envelope: no `schema` field, elements at the top level. */
 function envelope(title, elements, template) {
   return {
-    config: { wide_screen_mode: true },
+    // Feishu only makes a PATCH visible to everyone when both the original and the
+    // replacement card explicitly declare this. Without it the API still reports
+    // success, while the group keeps showing the old buttons/body forever.
+    config: { wide_screen_mode: true, update_multi: true },
     header: {
       title: { tag: 'plain_text', content: clip(title, 80) },
       template,

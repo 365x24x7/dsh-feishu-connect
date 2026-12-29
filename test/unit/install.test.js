@@ -9,7 +9,9 @@
 
 import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
+} from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -127,6 +129,19 @@ test('the link resolves as a directory or a link, never a broken path', (t) => {
   linkPackage(dir, fakeSource(t));
   const stat = lstatSync(join(dir, 'node_modules', '@cc-connect', 'dsh-feishu'));
   assert.ok(stat.isSymbolicLink() || stat.isDirectory(), 'a junction reads as a link or a directory');
+});
+
+test('linking a second checkout retargets the existing link without touching the first', (t) => {
+  const dir = profile(t);
+  const first = fakeSource(t);
+  const second = fakeSource(t);
+  const linkPath = join(dir, 'node_modules', '@cc-connect', 'dsh-feishu');
+
+  assert.equal(linkPackage(dir, first), true);
+  assert.equal(linkPackage(dir, second), true, 'a different checkout must replace the old link');
+  assert.equal(realpathSync.native(linkPath), realpathSync.native(second));
+  assert.ok(existsSync(join(first, 'package.json')), 'the checkout that used to be linked is untouched');
+  assert.equal(linkPackage(dir, second), false, 'the now-correct link is a no-op');
 });
 
 // --- legacy repair ---------------------------------------------------------

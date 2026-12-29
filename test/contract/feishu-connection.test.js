@@ -348,6 +348,34 @@ test('a card click\'s handler result rides back in the ACK frame as a toast', as
   connection.stop();
 });
 
+test('a card click ACK carries the raw replacement card as well as the toast', async () => {
+  const connection = makeConnection();
+  const card = { config: { update_multi: true }, header: { title: { tag: 'plain_text', content: '✅ 已提交' } }, elements: [] };
+  connection.on('event', (event) => {
+    const type = event.payload?.header?.event_type ?? '';
+    if (type === 'card.action.trigger') {
+      return Promise.resolve({ handled: true, toast: { type: 'success', content: '已提交' }, card });
+    }
+    return undefined;
+  });
+  await connection.start();
+  const socket = FakeSocket.instances.at(-1);
+  socket.open();
+
+  socket.receive(eventFrame({
+    schema: '2.0',
+    header: { event_type: 'card.action.trigger' },
+    event: { action: { value: { callback: 'cbatchs:x' }, tag: 'button' } },
+  }, { seqId: 22, messageId: 'om_click' }));
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  const ack = socket.sentFrames().filter((frame) => headerValue(frame, 'biz_rt') === '0').at(-1);
+  const response = JSON.parse(Buffer.from(JSON.parse(ack.payload.toString('utf8')).data, 'base64').toString('utf8'));
+  assert.deepEqual(response.card, { type: 'raw', data: card });
+  assert.equal(response.toast.content, '已提交');
+  connection.stop();
+});
+
 test('an ordinary event still acks immediately with no data even when handlers return values', async () => {
   const connection = makeConnection();
   connection.on('event', () => ({ toast: { type: 'info', content: 'ignored' } }));

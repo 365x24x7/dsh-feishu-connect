@@ -198,6 +198,21 @@ export function createInteractionBridge(options = {}) {
    * 「cc-work 会话 session-」 (the 「首次创建话题没有会话标题」 report).
    */
   const sessionTitle = typeof options.sessionTitle === 'function' ? options.sessionTitle : null;
+  /**
+   * Called before an interaction card is posted. The runtime uses this to freeze
+   * the progress card that the new question is about to push out of the tail;
+   * failures here must never prevent the interaction card itself from being sent.
+   */
+  const beforeCardPost = typeof options.beforeCardPost === 'function' ? options.beforeCardPost : null;
+  /**
+   * The topic of the Feishu prompt which is currently running this session.
+   *
+   * Session ids are not unique per topic when a top-level message reuses a
+   * chat-bound conversation. The routing fallback below can only pick one of that
+   * session's bindings, and it may be an older topic; an interactive card must go
+   * to the topic of the turn that raised it.
+   */
+  const activeDelivery = typeof options.activeDelivery === 'function' ? options.activeDelivery : null;
 
   /**
    * Switch the session's permission preset for a gear button (v1's `set_session_mode`).
@@ -300,7 +315,26 @@ export function createInteractionBridge(options = {}) {
     // Claim it before yielding: two rapid clicks must not enqueue two PATCHes.
     handle.settled = true;
     const card = settledCard(title, lines);
+    // The callback response can carry this card and replace the clicked message
+    // immediately. Keep it on the handle so handleCardAction can return it before
+    // the (possibly invisible to other members) PATCH has finished.
+    handle.replacement = card;
     const run = handle.queue.then(async () => {
+      if (handle.willAck !== true && typeof rest.recallMessage === 'function') {
+        // No callback response can carry a card for a typed answer or timeout. PATCH
+        // proved invisible in some clients, so remove the old buttons/body and append
+        // this compact result to the same topic instead.
+        try {
+          await rest.recallMessage(handle.messageId);
+          await sendCardTo(asTarget(entry), card);
+          traceSink?.('card-settle', { messageId: handle.messageId, title, ok: true, attempt: 1, via: 'replace' });
+          return true;
+        } catch (error) {
+          logger.warn?.('bridge: recall/replace settle failed, trying PATCH', {
+            messageId: handle.messageId, title, error: String(error?.message ?? error),
+          });
+        }
+      }
       const ok = await patchCard(handle, card, title);
       if (!ok) {
         // A permanently failed PATCH cannot remove the old buttons, but the outcome
@@ -400,6 +434,27 @@ export function createInteractionBridge(options = {}) {
    */
   async function resolveTarget(sessionId, title = '', options = {}) {
     if (desktopSuppressed(sessionId)) return null;
+
+    // 0. The request belongs to a live Feishu turn. That turn's original chat/root is
+    //    authoritative even when this session has been reused by more than one topic.
+    if (activeDelivery !== null) {
+      try {
+        const active = await activeDelivery(sessionId);
+        if (active !== null && active !== undefined && active.chatId) {
+          return {
+            chatId: active.chatId,
+            rootId: active.rootId ?? null,
+            workspaceId: active.workspaceId ?? '',
+            cwd: active.cwd ?? '',
+            fallback: false,
+          };
+        }
+      } catch (error) {
+        logger.warn?.('bridge: active-turn delivery lookup failed', {
+          sessionId, error: String(error?.message ?? error),
+        });
+      }
+    }
 
     // 1. A group that already exists for this session or its workspace — never one
     //    opened on the spot: `create: false` means "look, don't open", and the router
@@ -545,6 +600,17 @@ export function createInteractionBridge(options = {}) {
       }
     }
     return rest.sendCard(target.chatId, card);
+  }
+
+  async function announceCardPost(sessionId, kind) {
+    if (beforeCardPost === null || sessionId === '') return;
+    try {
+      await beforeCardPost(sessionId, kind);
+    } catch (error) {
+      logger.warn?.('bridge: progress-card pause before interaction failed', {
+        sessionId, kind, error: String(error?.message ?? error),
+      });
+    }
   }
 
   /** Plain-text fallback: a card that cannot be rendered must still be readable. */
@@ -755,6 +821,7 @@ export function createInteractionBridge(options = {}) {
     if (silenced) {
       posted = true; // nothing was sent, but nothing failed either
     } else {
+      await announceCardPost(sessionId, 'approval');
       try {
         const sent = await sendCardTo(target, card);
         trackCard(entry, sent);
@@ -850,6 +917,7 @@ export function createInteractionBridge(options = {}) {
     const target = asTarget(where);
     const current = interactions.current(batchId);
     if (entry === undefined || entry.closed === true || current === null) return;
+    await announceCardPost(entry.sessionId ?? '', 'question');
     const index = interactions.currentQuestionIndex(batchId);
     if (index < 0) return;
     const question = current.questions[index];
@@ -964,6 +1032,7 @@ export function createInteractionBridge(options = {}) {
     const entry = waiting.get(batchId);
     const current = interactions.current(batchId);
     if (entry === undefined || entry.closed === true || current === null) return;
+    await announceCardPost(entry.sessionId ?? '', 'summary');
     await settlePreviousCards(entry, '✅ 已作答', ['请确认并提交答案。']);
     const card = summaryCard({
       rows: interactions.summary(batchId),
@@ -1132,6 +1201,28 @@ export function createInteractionBridge(options = {}) {
   async function handleCardAction(payload) {
     const action = readCardAction(payload);
     if (action === null) return { handled: false, reason: 'no-callback' };
+    let clicked = null;
+    for (const entry of waiting.values()) {
+      const handle = cardsOf(entry).find((item) => item.messageId === action.messageId);
+      if (handle !== undefined) { clicked = handle; handle.willAck = true; break; }
+    }
+    const result = await handleCardActionInner(action);
+    // Approval resolution happens just after settle() releases the waterfall; give
+    // that microtask chain a moment to stamp the replacement for the clicked card.
+    if (clicked !== null && clicked.replacement === undefined) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 60);
+        timer.unref?.();
+      });
+    }
+    if (result !== null && clicked?.replacement !== undefined) {
+      return { ...result, card: clicked.replacement };
+    }
+    return result;
+  }
+
+  /** Apply one already-parsed callback; the public wrapper attaches the ACK card. */
+  async function handleCardActionInner(action) {
 
     const approval = parseApprovalCallback(action.callback);
     if (approval !== null) {

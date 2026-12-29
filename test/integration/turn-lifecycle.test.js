@@ -115,16 +115,17 @@ function fakeSessions(sessionList = [], options = {}) {
 }
 
 let counter = 0;
-function inbound(text, { chatId = 'chat-1', threadId = '' } = {}) {
+function inbound(text, { chatId = 'chat-1', threadId = '', rootId = '', messageId } = {}) {
   counter += 1;
   return {
     event: {
       sender: { sender_id: { open_id: 'ou_me' } },
       message: {
-        message_id: `om_${counter}`,
+        message_id: messageId ?? `om_${counter}`,
         chat_id: chatId,
         chat_type: 'group',
         ...(threadId === '' ? {} : { thread_id: threadId }),
+        ...(rootId === '' ? {} : { root_id: rootId, parent_id: rootId }),
         content: JSON.stringify({ text }),
       },
     },
@@ -343,15 +344,15 @@ test('a finished turn releases its slot in the concurrency counter', async () =>
   const { runtime, sessions } = harness({ behaviour: { queueMaxDepth: 1 } });
   await runtime.handleInbound(inbound('/workspace bind D:/work'));
 
-  const first = await runtime.handleInbound(inbound('one'));
+  const first = await runtime.handleInbound(inbound('one', { messageId: 'om_queue_one' }));
   assert.equal(first.handled, true);
-  const blocked = await runtime.handleInbound(inbound('two'));
+  const blocked = await runtime.handleInbound(inbound('two', { threadId: 'om_queue_one', rootId: 'om_queue_one' }));
   assert.equal(blocked.reason, 'queue-full', 'the limit is real');
 
   sessions.emit('session-new-1', { type: EventType.Result, done: true });
   await tick();
 
-  const after = await runtime.handleInbound(inbound('three'));
+  const after = await runtime.handleInbound(inbound('three', { threadId: 'om_queue_one', rootId: 'om_queue_one' }));
   assert.equal(after.handled, true, 'once the turn ends the slot is free again');
 });
 

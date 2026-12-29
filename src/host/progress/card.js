@@ -25,6 +25,7 @@ export const STATUS = Object.freeze({
   Completed: 'completed',
   Canceled: 'canceled',
   Failed: 'failed',
+  Waiting: 'waiting',
 });
 
 const DEFAULT_LIMITS = Object.freeze({ thinkingMaxLen: 300, toolMaxLen: 500 });
@@ -198,6 +199,13 @@ export function createProgressCard(options = {}) {
       return card;
     },
 
+    /** The turn is blocked on a Feishu question/approval card. */
+    wait(card) {
+      card.status = STATUS.Waiting;
+      card.dirty = true;
+      return card;
+    },
+
     /**
      * Render the card state into a Feishu interactive card.
      *
@@ -298,7 +306,7 @@ export function createProgressCard(options = {}) {
 
       return {
         schema: '2.0',
-        config: { wide_screen_mode: true },
+        config: { wide_screen_mode: true, update_multi: true },
         header: {
           title: { tag: 'plain_text', content: `${this.agent} · ${meta.label}` },
           template: meta.template,
@@ -322,6 +330,7 @@ const STATUS_LABEL = Object.freeze({
   [STATUS.Completed]: '已完成',
   [STATUS.Canceled]: '已取消',
   [STATUS.Failed]: '失败',
+  [STATUS.Waiting]: '等待操作',
 });
 
 const TEMPLATE = Object.freeze({
@@ -330,6 +339,7 @@ const TEMPLATE = Object.freeze({
   [STATUS.Completed]: 'green',
   [STATUS.Canceled]: 'grey',
   [STATUS.Failed]: 'red',
+  [STATUS.Waiting]: 'orange',
 });
 
 /**
@@ -349,8 +359,7 @@ const STATE_META = Object.freeze({
   },
   [STATUS.Failed]: { label: '失败', template: 'red', footer: '本过程卡片已停止更新（失败），完整错误说明见下一条消息。' },
   [STATUS.Canceled]: { label: '已中断', template: 'yellow', footer: '本次任务被中断，卡片停止更新。直接发送新消息即可继续。' },
-  /** Reserved for a turn that is blocked on the user (v1's orange 「等待操作」). */
-  Waiting: { label: '等待操作', template: 'orange', footer: '正在等待你的操作（授权 / 提问 / 计划批准），卡片暂停更新。' },
+  [STATUS.Waiting]: { label: '等待操作', template: 'orange', footer: '正在等待你的操作（授权 / 提问 / 计划批准），卡片暂停更新。' },
 });
 
 /** One collapsible lane, styled the way v1 built its panels. */

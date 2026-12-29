@@ -360,18 +360,22 @@ export function createLongConnection(options) {
         && typeof returned.then === 'function') {
         // `{toast}` is the SDK's `CardActionTriggerResponse` envelope (`Toast *json:"toast"`),
         // so the raw toast from the handler is wrapped once, here.
-        const pendingToast = Promise.resolve(returned).then(
-          (result) => (result?.toast === undefined || result?.toast === null
-            ? null
-            : { toast: result.toast }),
-          () => null,
-        );
+        const pendingAck = Promise.resolve(returned).then((result) => {
+          if (result === null || result === undefined) return null;
+          const data = {};
+          if (result.toast !== undefined && result.toast !== null) data.toast = result.toast;
+          if (result.card !== undefined && result.card !== null) {
+            // `card.action.trigger` responses carry card JSON as a raw wrapper.
+            data.card = result.card.type === 'raw' ? result.card : { type: 'raw', data: result.card };
+          }
+          return Object.keys(data).length === 0 ? null : data;
+        }, () => null);
         const timeout = new Promise((resolve) => {
           const timer = setTimeout(() => resolve({ toast: { type: 'info', content: '⏳ 处理中…' } }), cardActionAckMs);
           timer.unref?.();
         });
         const gen = connectionGeneration;
-        void Promise.race([pendingToast, timeout]).then((data) => {
+        void Promise.race([pendingAck, timeout]).then((data) => {
           respond(responseFrame(frame, 200, data ?? { toast: { type: 'info', content: '✅ 已处理。' } }), gen);
         });
         return;

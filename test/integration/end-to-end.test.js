@@ -14,12 +14,13 @@ import { createInteractionManager } from '../../src/host/interaction/manager.js'
 import { createProgressCard } from '../../src/host/progress/card.js';
 import { createQuietHours } from '../../src/host/quiet/hours.js';
 import { createRoutingStore } from '../../src/host/routing/store.js';
+import { emptyState } from '../../src/host/storage/state.js';
 import { buildAnswer, createRuntime, normalizeInbound } from '../../src/host/runtime.js';
 import { cardText } from '../support/card-text.js';
 
 // --- fakes -----------------------------------------------------------------
 
-function fakeRest() {
+function fakeRest(options = {}) {
   const sent = [];
   let cardCounter = 0;
   return {
@@ -36,6 +37,15 @@ function fakeRest() {
     },
     async updateCard(messageId, card) { sent.push({ kind: 'patch', messageId, card }); },
     async urgent() {},
+    async getMessageResource(messageId, fileKey, type = 'image') {
+      sent.push({ kind: 'resource', messageId, fileKey, type });
+      if (typeof options.getMessageResource === 'function') {
+        return options.getMessageResource(messageId, fileKey, type);
+      }
+      const resource = options.images?.[fileKey];
+      if (resource === undefined) throw new Error(`unexpected image resource ${fileKey}`);
+      return resource;
+    },
     texts() { return sent.filter((entry) => entry.kind === 'text' || entry.kind === 'reply').map((entry) => entry.text); },
     cards() { return sent.filter((entry) => entry.card !== undefined); },
     /**
@@ -92,7 +102,7 @@ function fakeSessions() {
 
 let messageCounter = 0;
 
-function inbound(text, { chatId = 'chat-1', threadId = '', messageId, openId = 'ou_me' } = {}) {
+function inbound(text, { chatId = 'chat-1', threadId = '', rootId = '', messageId, openId = 'ou_me' } = {}) {
   // Every message needs its own id: sharing one would be dropped as a redelivery,
   // which is correct behaviour but makes a test look broken for the wrong reason.
   messageCounter += 1;
@@ -105,14 +115,34 @@ function inbound(text, { chatId = 'chat-1', threadId = '', messageId, openId = '
         chat_id: chatId,
         chat_type: 'group',
         ...(threadId === '' ? {} : { thread_id: threadId }),
+        ...(rootId === '' ? {} : { root_id: rootId, parent_id: rootId }),
         content: JSON.stringify({ text }),
       },
     },
   };
 }
 
+function attachmentInbound(messageType, content, { chatId = 'chat-1', messageId } = {}) {
+  messageCounter += 1;
+  return {
+    event: {
+      sender: { sender_id: { open_id: 'ou_me' } },
+      message: {
+        message_id: messageId ?? `om_attachment_${messageCounter}`,
+        chat_id: chatId,
+        chat_type: 'group',
+        message_type: messageType,
+        content: JSON.stringify(content),
+      },
+    },
+  };
+}
+
+const PNG_BYTES = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01]);
+const JPEG_BYTES = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0x02]);
+
 function harness(options = {}) {
-  const rest = fakeRest();
+  const rest = fakeRest(options.rest);
   const sessions = fakeSessions();
   const routing = createRoutingStore({ now: () => 1000 });
   const quiet = createQuietHours({
@@ -121,11 +151,13 @@ function harness(options = {}) {
   });
   const interactions = createInteractionManager({ now: () => 1000 });
   const progress = createProgressCard({ display: { thinkingMessages: true, toolMessages: true, mergeText: true } });
+  const stateStore = { state: emptyState(), scheduleSave() {} };
 
   const runtime = createRuntime({
     rest,
     sessions,
     routing,
+    stateStore,
     quiet,
     interactions,
     progress,
@@ -161,6 +193,105 @@ test('malformed content falls back to the raw string instead of emptying the mes
   const payload = inbound('x');
   payload.event.message.content = 'not json';
   assert.equal(normalizeInbound(payload).text, 'not json');
+});
+
+// --- inbound images --------------------------------------------------------
+
+test('an image message downloads its resource and becomes a native DSH image part', async () => {
+  const { runtime, rest } = harness({
+    rest: { images: { img_one: { bytes: PNG_BYTES, contentType: 'image/png; charset=binary' } } },
+  });
+  const parsed = normalizeInbound(attachmentInbound('image', { image_key: 'img_one' }, { messageId: 'om_img_one' }));
+  const prompt = await runtime.buildPromptFor(parsed);
+
+  assert.equal(prompt.text, '（用户发来一张图片）');
+  assert.equal(prompt.images.length, 1);
+  assert.equal(prompt.images[0].mediaType, 'image/png');
+  assert.equal(prompt.images[0].name, 'feishu-image-1.png');
+  assert.deepEqual([...Buffer.from(prompt.images[0].base64, 'base64')], [...PNG_BYTES]);
+  assert.deepEqual(
+    rest.sent.filter((entry) => entry.kind === 'resource').map((entry) => [entry.messageId, entry.fileKey, entry.type]),
+    [['om_img_one', 'img_one', 'image']],
+  );
+});
+
+test('a rich-text post downloads every embedded image in reading order', async () => {
+  const { runtime } = harness({
+    rest: {
+      images: {
+        img_png: { bytes: PNG_BYTES, contentType: 'image/png' },
+        img_jpeg: { bytes: JPEG_BYTES, contentType: 'image/jpeg' },
+      },
+    },
+  });
+  const parsed = normalizeInbound(attachmentInbound('post', {
+    title: '两张图',
+    content: [[
+      { tag: 'text', text: '先看' },
+      { tag: 'img', image_key: 'img_png' },
+      { tag: 'img', image_key: 'img_jpeg' },
+    ]],
+  }, { messageId: 'om_post_two' }));
+  const prompt = await runtime.buildPromptFor(parsed);
+
+  assert.equal(prompt.text, '两张图\n先看');
+  assert.deepEqual(prompt.images.map((image) => image.mediaType), ['image/png', 'image/jpeg']);
+  assert.deepEqual(prompt.images.map((image) => image.name), ['feishu-image-1.png', 'feishu-image-2.jpg']);
+});
+
+test('an accepted image reaches session/prompt through the normal bound-chat flow', async () => {
+  const { runtime, sessions } = harness({
+    rest: { images: { img_flow: { bytes: PNG_BYTES, contentType: 'image/png' } } },
+  });
+  await runtime.handleInbound(inbound('/bind D:/work', { messageId: 'om_bind_flow' }));
+  const result = await runtime.handleInbound(attachmentInbound(
+    'image',
+    { image_key: 'img_flow' },
+    { messageId: 'om_image_flow' },
+  ));
+  const sent = sessions.calls.find((call) => call.method === 'sendInput');
+
+  assert.equal(result.handled, true);
+  assert.equal(sent.text.text, '（用户发来一张图片）');
+  assert.deepEqual(sent.text.images.map((image) => image.mediaType), ['image/png']);
+});
+
+test('a downloaded image with an unsupported type is refused before session creation', async () => {
+  const { runtime, sessions, rest } = harness({
+    rest: { images: { img_bmp: { bytes: Uint8Array.from([0x42, 0x4d, 0x00]), contentType: 'image/bmp' } } },
+  });
+  await runtime.handleInbound(inbound('/bind D:/work', { messageId: 'om_bind_bmp' }));
+  const created = sessions.calls.filter((call) => call.method === 'create').length;
+  const result = await runtime.handleInbound(attachmentInbound('image', { image_key: 'img_bmp' }, { messageId: 'om_bmp' }));
+
+  assert.equal(result.reason, 'error');
+  assert.match(result.error, /图片格式不受支持/);
+  assert.equal(sessions.calls.filter((call) => call.method === 'create').length, created);
+  assert.match(rest.lastMessage(), /图片格式不受支持/);
+});
+
+test('a failed image download can be retried with the same Feishu message id', async () => {
+  let attempts = 0;
+  const { runtime, rest } = harness({
+    rest: {
+      getMessageResource: async () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error('transient resource read failure');
+        return { bytes: PNG_BYTES, contentType: 'image/png' };
+      },
+    },
+  });
+  await runtime.handleInbound(inbound('/bind D:/work', { messageId: 'om_bind_retry' }));
+  const payload = attachmentInbound('image', { image_key: 'img_retry' }, { messageId: 'om_image_retry' });
+  const first = await runtime.handleInbound(payload);
+  const firstMessage = rest.lastMessage();
+  const second = await runtime.handleInbound(payload);
+
+  assert.equal(first.reason, 'error');
+  assert.match(firstMessage, /图片取回失败：transient resource read failure/);
+  assert.equal(second.handled, true, 'the deduplicator released the failed delivery');
+  assert.equal(attempts, 2);
+  assert.equal(runtime.inboundLog().filter((entry) => entry.kind === 'error').length, 1);
 });
 
 // --- unbound chat ----------------------------------------------------------
@@ -225,12 +356,26 @@ test('a second message in the same conversation reuses the session', async () =>
   const { runtime, sessions } = harness();
   await runtime.handleInbound(inbound('/workspace bind D:/work'));
   await runtime.handleInbound(inbound('first', { messageId: 'om_a' }));
-  await runtime.handleInbound(inbound('second', { messageId: 'om_b' }));
+  await runtime.handleInbound(inbound('second', {
+    messageId: 'om_b', threadId: 'omt_same', rootId: 'om_a',
+  }));
 
   const creates = sessions.calls.filter((call) => call.method === 'create');
   assert.equal(creates.length, 1, 'the conversation keeps its session');
   const sent = sessions.calls.filter((call) => call.method === 'sendInput');
   assert.deepEqual(sent.map((call) => call.text), ['first', 'second']);
+});
+
+test('a new top-level prompt starts a new session even when the group binding names an old one', async () => {
+  const { runtime, sessions } = harness();
+  await runtime.handleInbound(inbound('/workspace bind D:/work'));
+  const first = await runtime.handleInbound(inbound('first topic', { messageId: 'om_topic_one' }));
+  const second = await runtime.handleInbound(inbound('second topic', { messageId: 'om_topic_two' }));
+
+  assert.notEqual(first.sessionId, second.sessionId);
+  assert.equal(first.route, 'topic-new');
+  assert.equal(second.route, 'topic-new');
+  assert.equal(sessions.calls.filter((call) => call.method === 'create').length, 2);
 });
 
 test('a duplicate event does not start a second turn', async () => {
@@ -315,7 +460,9 @@ test('/cancel cancels the session and marks the card cancelled', async () => {
   await runtime.handleInbound(inbound('/workspace bind D:/work'));
   await runtime.handleInbound(inbound('long job', { messageId: 'om_2' }));
   await tick();
-  await runtime.handleInbound(inbound('/cancel', { messageId: 'om_3' }));
+  await runtime.handleInbound(inbound('/cancel', {
+    messageId: 'om_3', threadId: 'omt_cancel', rootId: 'om_2',
+  }));
 
   assert.equal(sessions.calls.filter((call) => call.method === 'cancel').length, 1);
   const lastCard = [...rest.sent].reverse().find((entry) => entry.card !== undefined);
@@ -588,7 +735,9 @@ test('a second prompt gets its own progress card and does not inherit the first 
   sessions.emit('session-1', { type: 'result', done: true, content: 'answer one' });
   await tick();
 
-  await runtime.handleInbound(inbound('second request', { messageId: 'om_second' }));
+  await runtime.handleInbound(inbound('second request', {
+    messageId: 'om_second', threadId: 'omt_first', rootId: 'om_first',
+  }));
   await tick();
   const progress = rest.sent.filter((entry) => entry.kind === 'reply-card'
     && JSON.stringify(entry.card).includes('本过程卡片') === false
@@ -616,6 +765,85 @@ test('a second prompt gets its own progress card and does not inherit the first 
   assert.match(JSON.stringify(finalSecond.card), /已完成/);
   assert.match(JSON.stringify(finalSecond.card), /second thought/);
   assert.match(JSON.stringify(rest.sent.filter((e) => e.kind === 'reply-card').at(-1)), /answer two/);
+});
+
+test('an interaction freezes the inline card and the resumed turn continues in a new tail card', async () => {
+  const { runtime, rest, sessions } = harness();
+  await runtime.handleInbound(inbound('/workspace bind D:/work'));
+  await runtime.handleInbound(inbound('ask me first', { messageId: 'om_question_turn' }));
+  await tick();
+  const firstCard = rest.sent.filter((entry) => entry.kind === 'reply-card').at(-1);
+  const firstId = firstCard.id;
+  sessions.emit('session-1', { type: 'thinking', content: 'before asking' });
+  await tick();
+
+  // This is the hook the bridge calls just before it appends the question card.
+  await runtime.noteInteractionPosting('session-1');
+  const waiting = rest.sent.filter((entry) => entry.kind === 'patch' && entry.messageId === firstId).at(-1);
+  assert.match(JSON.stringify(waiting.card), /等待操作/);
+  assert.match(JSON.stringify(waiting.card), /暂停更新/);
+
+  // Simulate the question card that the bridge posts next.
+  rest.sent.push({ kind: 'reply-card', id: 'om_question_card', card: { elements: [{ content: '请回答问题' }] } });
+  const boundary = rest.sent.length;
+  sessions.emit('session-1', { type: 'thinking', content: 'the user answered' });
+  await tick();
+
+  const resumed = rest.sent.slice(boundary).filter((entry) => entry.kind === 'reply-card');
+  assert.equal(resumed.length, 1, 'resumed progress is posted as a fresh message');
+  assert.notEqual(resumed[0].id, firstId);
+  assert.ok(rest.sent.indexOf(resumed[0]) > rest.sent.findIndex((entry) => entry.id === 'om_question_card'));
+  assert.match(JSON.stringify(resumed[0].card), /the user answered/);
+  assert.equal(
+    rest.sent.slice(boundary).some((entry) => entry.kind === 'patch' && entry.messageId === firstId),
+    false,
+    'the frozen card above the question is never updated again',
+  );
+
+  sessions.emit('session-1', { type: 'result', done: true, content: 'final answer' });
+  await tick();
+  const terminal = rest.sent.filter((entry) => entry.kind === 'patch' && entry.messageId === resumed[0].id).at(-1);
+  assert.match(JSON.stringify(terminal.card), /已完成/);
+  const answer = rest.sent.filter((entry) => entry.kind === 'reply-card').at(-1);
+  assert.notEqual(answer.id, resumed[0].id, 'the final answer is still its own message at the tail');
+  assert.ok(rest.sent.indexOf(answer) > rest.sent.indexOf(resumed[0]));
+});
+
+test('an interaction answered with an immediate final result still gets a completed tail card', async () => {
+  const { runtime, rest, sessions } = harness();
+  await runtime.handleInbound(inbound('/workspace bind D:/work'));
+  await runtime.handleInbound(inbound('answer this first', { messageId: 'om_question_result' }));
+  await tick();
+  sessions.emit('session-1', { type: 'thinking', content: 'working before asking' });
+  await tick();
+  const oldId = rest.sent.filter((entry) => entry.kind === 'reply-card').at(-1).id;
+  await runtime.noteInteractionPosting('session-1');
+  const boundary = rest.sent.length;
+
+  sessions.emit('session-1', { type: 'result', done: true, content: 'answer after confirmation' });
+  await tick();
+  const resumed = rest.sent.slice(boundary).find((entry) => (
+    entry.kind === 'reply-card' && /DSH/.test(JSON.stringify(entry.card))
+  ));
+  assert.ok(resumed, 'a fresh progress card is created after the answer');
+  assert.match(JSON.stringify(resumed.card), /已完成/);
+  assert.doesNotMatch(JSON.stringify(resumed.card), /等待操作/);
+  assert.equal(
+    rest.sent.slice(boundary).some((entry) => entry.kind === 'patch' && entry.messageId === oldId),
+    false,
+  );
+});
+
+test('the active Feishu turn exposes its own root for cards, even when the session owns older topics', async () => {
+  const { runtime, sessions } = harness();
+  await runtime.handleInbound(inbound('/workspace bind D:/work'));
+  const started = await runtime.handleInbound(inbound('start here', { messageId: 'om_root_for_cards' }));
+  sessions.emit('session-1', { type: 'thinking', content: 'choosing a question' });
+  await tick();
+
+  const target = runtime.deliveryForActiveTurn(started.sessionId);
+  assert.equal(target.chatId, 'chat-1');
+  assert.equal(target.rootId, 'om_root_for_cards', 'a top-level prompt becomes the root of its own new topic');
 });
 
 test('a closed follow stream releases its slot and closes the card instead of stranding the topic', async () => {
@@ -694,8 +922,12 @@ test('a retired follow stream cannot write old events or answers into the reboun
   await runtime.handleInbound(inbound('old task', { messageId: 'om_old' }));
   await tick();
 
-  await runtime.handleInbound(inbound('/bind D:/work', { messageId: 'om_rebind' }));
-  await runtime.handleInbound(inbound('new task', { messageId: 'om_new' }));
+  await runtime.handleInbound(inbound('/new', {
+    messageId: 'om_rebind', threadId: 'omt_old', rootId: 'om_old',
+  }));
+  await runtime.handleInbound(inbound('new task', {
+    messageId: 'om_new', threadId: 'omt_old', rootId: 'om_old',
+  }));
   await tick();
 
   // The old follow handle is still held by the fake host; after a rebind its late
@@ -722,7 +954,9 @@ test('durable turn numbers keep queued prompts separate and stale terminal event
   await tick();
 
   // Second prompt is accepted into the queue while turn 1 is active.
-  await runtime.handleInbound(inbound('prompt two', { messageId: 'om_turn_2' }));
+  await runtime.handleInbound(inbound('prompt two', {
+    messageId: 'om_turn_2', threadId: 'omt_turn', rootId: 'om_turn_1',
+  }));
   await tick();
   assert.match(JSON.stringify(rest.sent.filter((entry) => entry.kind === 'reply-card').at(-1).card), /排队中/);
   // A duplicate start for turn 1 must not wake the queued second prompt.

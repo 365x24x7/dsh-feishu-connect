@@ -63,6 +63,37 @@ test('what is written comes back, including the routing section', (t) => {
   assert.equal(second.state.badChats.oc_dead.error, '232009');
 });
 
+test('a one-shot repair journal fixes an already-split topic and is consumed', (t) => {
+  const home = sandbox(t);
+  const clock = () => 50;
+  const first = createStateStore({ home, environment: {}, debounceMs: 1, now: clock });
+  first.state.routing.workspaces.push({ id: 'ws-1', path: 'D:/work', sessionIds: ['s-good', 's-wrong'] });
+  first.state.routing.bindings.push(
+    { chatId: 'oc_a', topicId: 'omt_topic', workspaceId: 'ws-1', sessionId: 's-wrong', boundAt: 2 },
+  );
+  assert.equal(first.flush(), true);
+  const dir = join(home, '.cc-connect-v2');
+  writeFileSync(join(dir, 'pending-topic-repair.json'), JSON.stringify({
+    version: 1,
+    repairs: [{
+      chatId: 'oc_a', threadId: 'omt_topic', rootId: 'om_root',
+      fromSessionId: 's-wrong', toSessionId: 's-good',
+    }],
+  }));
+
+  const repaired = createStateStore({ home, environment: {}, debounceMs: 1, now: clock });
+  assert.ok(repaired.topicRepairs > 0);
+  assert.equal(repaired.state.routing.bindings[0].sessionId, 's-good');
+  assert.equal(repaired.state.topicOwners.oc_a['r:om_root'].sessionId, 's-good');
+  assert.equal(repaired.state.topicOwners.oc_a['t:omt_topic'].sessionId, 's-good');
+  assert.equal(repaired.state.topicRoots['oc_a|s-good'].rootId, 'om_root');
+  assert.equal(existsSync(join(dir, 'pending-topic-repair.json')), false, 'the journal is consumed');
+  assert.equal(readdirSync(dir).filter((name) => name.startsWith('pending-topic-repair.json.applied-')).length, 1);
+
+  const reopened = createStateStore({ home, environment: {}, debounceMs: 1, now: clock });
+  assert.equal(reopened.state.routing.bindings[0].sessionId, 's-good');
+});
+
 test('a topic root remembers whether it was headed by the real title, across a restart', (t) => {
   // Diagnostic record added 2026-12-09: 「首次创建话题没有会话标题」 is answerable from
   // state alone only if `titled`/`title` survive the round trip. An entry written by an

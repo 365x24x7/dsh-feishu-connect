@@ -29,7 +29,9 @@ import {
 import { STATUS } from './progress/card.js';
 import { archiveCallback, parseArchiveCallback, parseCommandCallback } from './interaction/callback.js';
 import { normalizeCardAction } from './interaction/bridge.js';
+import { settledCard } from './interaction/cards.js';
 import { prepareCardMarkdown } from './feishu/markdown.js';
+import { imageMediaType } from './feishu/rest.js';
 import { MODE_REPLY, effectiveDisplay, isDisplayMode, nextDisplayMode } from './display-mode.js';
 import { forgetTopicOwner, lookupTopicOwner, recordTopicOwner } from './routing/topics.js';
 import {
@@ -75,24 +77,41 @@ export function normalizeInbound(payload) {
   // resolved to bytes later (in buildPrompt) because the download needs the message id
   // this envelope carries.
   const messageType = typeof message.message_type === 'string' ? message.message_type : '';
-  let imageKey = '';
+  const imageKeys = [];
   let fileName = '';
   if (messageType === 'image') {
-    imageKey = typeof contentObject?.image_key === 'string' ? contentObject.image_key : '';
+    if (typeof contentObject?.image_key === 'string' && contentObject.image_key !== '') {
+      imageKeys.push(contentObject.image_key);
+    }
   } else if (messageType === 'file') {
     fileName = typeof contentObject?.file_name === 'string' ? contentObject.file_name : '';
   } else if (messageType === 'post') {
-    // Rich text: flatten every text node so at least the words reach the session.
+    // Rich text carries text and `img` nodes in the same tree. Flatten the text and
+    // collect every image key in reading order: dropping the img nodes was another
+    // silent "I sent a picture and it disappeared" path, distinct from the bad
+    // resource URL. The title is part of the readable message too.
     const flatten = (node) => {
       if (typeof node === 'string') return node;
       if (node === null || typeof node !== 'object') return '';
+      if (node.tag === 'img' && typeof node.image_key === 'string' && node.image_key !== '') {
+        imageKeys.push(node.image_key);
+        return '';
+      }
       if (typeof node.content === 'string') return node.content;
       if (typeof node.text === 'string') return node.text;
       if (Array.isArray(node)) return node.map(flatten).join('');
       if (node.content !== undefined && node.content !== null) return flatten(node.content);
       return '';
     };
-    text = flatten(contentObject);
+    const localized = contentObject?.content === undefined
+      ? Object.values(contentObject ?? {}).find((value) => (
+        value !== null && typeof value === 'object' && value.content !== undefined
+      ))
+      : null;
+    const post = localized ?? contentObject;
+    const title = flatten(post?.title);
+    const body = flatten(post?.content);
+    text = [title, body].filter((part) => part !== '').join('\n');
   }
 
   return {
@@ -108,7 +127,8 @@ export function normalizeInbound(payload) {
     parentId: typeof message.parent_id === 'string' ? message.parent_id : '',
     text,
     messageType,
-    imageKey,
+    imageKey: imageKeys[0] ?? '',
+    imageKeys,
     fileName,
     openId: event?.sender?.sender_id?.open_id ?? '',
     mentions: Array.isArray(message.mentions) ? message.mentions : [],
@@ -201,6 +221,16 @@ export function createRuntime(deps) {
    * the model rewrites the list every step, so only the newest one per session matters.
    */
   const latestTodos = new Map();
+
+  /**
+   * One-shot command cards (currently the archive confirmation) that have already
+   * been claimed. Feishu can deliver the same card click twice or a slow client can
+   * be tapped again while the archive call is in flight; the handler must not run
+   * the destructive action twice. Bounded because card ids never need to outlive a
+   * normal session's lifetime here.
+   */
+  const claimedActionCards = new Set();
+  const CLAIMED_ACTION_LIMIT = 500;
 
   /**
    * The last few inbound messages and what became of each.
@@ -511,17 +541,41 @@ export function createRuntime(deps) {
    */
   async function buildPrompt(inbound) {
     const text = stripMention(inbound.text).trim();
-    if (inbound.messageType === 'image' && typeof inbound.imageKey === 'string' && inbound.imageKey !== '') {
-      try {
-        const resource = await deps.rest.getMessageResource(inbound.messageId, inbound.imageKey, 'image');
-        const mediaType = /^image\//.test(resource.contentType) ? resource.contentType : 'image/png';
-        return {
-          text: text === '' ? '（用户发来一张图片）' : text,
-          image: { base64: Buffer.from(resource.bytes).toString('base64'), mediaType },
-        };
-      } catch (error) {
-        throw new Error(`图片取回失败：${error?.message ?? error}`);
+    const keys = Array.isArray(inbound.imageKeys) && inbound.imageKeys.length > 0
+      ? inbound.imageKeys
+      : (typeof inbound.imageKey === 'string' && inbound.imageKey !== '' ? [inbound.imageKey] : []);
+    if (keys.length > 0) {
+      const images = [];
+      for (let index = 0; index < keys.length; index += 1) {
+        const key = keys[index];
+        let resource;
+        try {
+          resource = await deps.rest.getMessageResource(inbound.messageId, key, 'image');
+        } catch (error) {
+          const which = keys.length > 1 ? `（第 ${index + 1}/${keys.length} 张）` : '';
+          throw new Error(`图片取回失败${which}：${error?.message ?? error}`);
+        }
+        const mediaType = imageMediaType(resource?.bytes, resource?.contentType);
+        if (mediaType === '') {
+          const which = keys.length > 1 ? `（第 ${index + 1}/${keys.length} 张）` : '';
+          throw new Error(`图片格式不受支持${which}：仅支持 PNG、JPEG、WebP 和 GIF。`);
+        }
+        const extension = mediaType === 'image/jpeg' ? 'jpg' : mediaType.slice('image/'.length);
+        images.push({
+          base64: Buffer.from(resource.bytes).toString('base64'),
+          mediaType,
+          name: `feishu-image-${index + 1}.${extension}`,
+        });
       }
+      return {
+        text: text === ''
+          ? (images.length === 1 ? '（用户发来一张图片）' : `（用户发来 ${images.length} 张图片）`)
+          : text,
+        images,
+      };
+    }
+    if (inbound.messageType === 'image') {
+      throw new Error('图片取回失败：消息中没有 image_key。');
     }
     if (inbound.messageType === 'file') {
       throw new Error(`暂不支持直接接收文件「${inbound.fileName || inbound.text}」：请把文件放进工作区目录后在桌面里引用，或把关键内容粘贴为文字发来。`);
@@ -539,6 +593,39 @@ export function createRuntime(deps) {
 
   function sleep(ms) {
     return new Promise((resolve) => { setTimeout(resolve, ms); });
+  }
+
+  /** The Feishu message a card callback came from, in either envelope shape. */
+  function actionCardId(payload) {
+    return String(payload?.open_message_id ?? payload?.context?.open_message_id ?? '');
+  }
+
+  /**
+   * Replace a clicked one-shot command card with a compact, button-less outcome.
+   *
+   * The interaction bridge has the same guarantee for its own cards. Command cards
+   * previously kept their buttons forever, so the archive confirmation remained an
+   * active destructive control after it had already been used. Bounded retries mirror
+   * the bridge because losing this PATCH silently leaves the dangerous button behind.
+   */
+  async function patchActionCard(payload, title, lines) {
+    const messageId = actionCardId(payload);
+    if (messageId === '') return false;
+    const card = settledCard(title, lines);
+    let lastError = null;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        await deps.rest.updateCard(messageId, card);
+        return true;
+      } catch (error) {
+        lastError = error;
+        if (attempt < 3) await sleep(40 * 2 ** (attempt - 1));
+      }
+    }
+    logger.warn?.('cc-connect: could not retire command card', {
+      messageId, title, error: String(lastError?.message ?? lastError),
+    });
+    return false;
   }
 
   /** Create a turn record. The card starts in 「排队中」 until DSH starts the turn. */
@@ -563,6 +650,8 @@ export function createRuntime(deps) {
       timer: null,
       turnTimer: null,
       flushing: null,
+      /** '' | 'sealing' | 'sealed' — a newer interaction card now follows this one. */
+      cardSealed: '',
       retryAttempt: 0,
       canceling: false,
       suppressPush: false,
@@ -643,6 +732,79 @@ export function createRuntime(deps) {
   }
 
   /**
+   * Remember which DSH conversation a Feishu topic belongs to when our own
+   * threaded reply is what created or continued that topic.
+   *
+   * A top-level group message initially has no `thread_id`: it is routed to the
+   * group/chat conversation. Replying with `reply_in_thread` is what turns that
+   * message into a topic root. Without recording that fact here, the next message
+   * *inside the new topic* looks like an ownerless new topic and gets a second
+   * session. The root id is already known before Feishu returns; a returned thread
+   * id is an additional alias, not a requirement.
+   *
+   * @param {object} inbound the message we answered
+   * @param {{messageId?: string, rootId?: string, threadId?: string}} [sent] reply receipt
+   * @param {string} [hint] the session that produced the reply, when the caller knows it
+   * @returns {boolean} whether ownership was newly persisted (or already agreed)
+   */
+  function rememberOpenedTopic(inbound, sent, hint = '') {
+    if (inbound === null || typeof inbound !== 'object') return false;
+    if (inbound.chatType === 'p2p' || !policy.threadIsolation || !policy.replyInThread) return false;
+    const state = deps.stateStore?.state;
+    if (state === undefined || state === null || typeof state !== 'object') return false;
+    const chatId = String(inbound.chatId ?? '');
+    if (chatId === '') return false;
+
+    const openedAtTopLevel = String(inbound.threadId ?? '') === '';
+    const rootId = openedAtTopLevel
+      ? String(inbound.messageId ?? '')
+      : String(inbound.rootId || sent?.rootId || '');
+    const threadId = String(inbound.threadId || sent?.threadId || '');
+    if (rootId === '' && threadId === '') return false;
+
+    const key = keyFor(chatId, inbound.threadId || null);
+    const entry = conversations.get(key);
+    // Exact only: after `/new` or `/unbind` the group default must not be mistaken
+    // for this topic's session merely because `reply()` is sending the confirmation.
+    const binding = typeof deps.routing.resolveExact === 'function'
+      ? deps.routing.resolveExact(chatId, inbound.threadId || null)
+      : null;
+    const sessionId = String(hint || entry?.sessionId || binding?.sessionId || '');
+    if (sessionId === '') return false;
+
+    const recorded = recordTopicOwner(state, {
+      chatId,
+      sessionId,
+      ...(rootId === '' ? {} : { rootId }),
+      ...(threadId === '' ? {} : { threadId }),
+      ts: now(),
+    });
+    if (recorded === false) return false;
+
+    // `topicRoots` is what interaction cards use to find the thread to post into.
+    // Reuse the real root of this conversation's first topic; a session which already
+    // has an unrelated root is left untouched rather than silently moved.
+    if (!state.topicRoots || typeof state.topicRoots !== 'object') state.topicRoots = {};
+    const cacheKey = `${chatId}|${sessionId}`;
+    const cached = state.topicRoots[cacheKey];
+    if (rootId !== '' && (cached === undefined || cached?.rootId === rootId)) {
+      state.topicRoots[cacheKey] = {
+        ...(cached ?? {}),
+        rootId,
+        ts: now(),
+        ...(cached === undefined ? { titled: false } : {}),
+      };
+    }
+    deps.stateStore.scheduleSave?.();
+    diag('topic-linked', {
+      chatId, sessionId,
+      ...(rootId === '' ? {} : { rootId }),
+      ...(threadId === '' ? {} : { threadId }),
+    });
+    return true;
+  }
+
+  /**
    * Post a card with the same routing a text reply would get.
    *
    * v1's `SendCard` replied into the trigger's thread when `reply_in_thread` was on and
@@ -659,7 +821,9 @@ export function createRuntime(deps) {
     const inThread = policy.replyInThread && inbound.chatType !== 'p2p';
     if (typeof deps.rest.replyCard === 'function') {
       try {
-        return await deps.rest.replyCard(inbound.messageId, card, { inThread });
+        const sent = await deps.rest.replyCard(inbound.messageId, card, { inThread });
+        if (inThread) rememberOpenedTopic(inbound, sent, turn?.sessionId || entry.sessionId);
+        return sent;
       } catch (error) {
         // A card that cannot be threaded is still worth posting: losing the progress card
         // entirely is worse than showing it in the timeline.
@@ -704,6 +868,109 @@ export function createRuntime(deps) {
   }
 
   /**
+   * Put a fresh progress card at the tail after an interaction has been answered.
+   *
+   * The old card was frozen with 「等待操作」 before the question/approval was posted.
+   * Its history is carried into the new card, but its message id is deliberately
+   * forgotten: future state changes are appended in a new message instead of
+   * patching a card that now sits above several newer messages.
+   */
+  function rotateSealedCard(turn) {
+    if (turn?.cardSealed !== 'sealed') return false;
+    turn.cardSealed = '';
+    if (turn.card === null) return false;
+    const previous = turn.card;
+    const fresh = deps.progress.create(turn.sessionId, previous.title);
+    if (Array.isArray(previous.thinking)) fresh.thinking = previous.thinking;
+    if (Array.isArray(previous.tools)) fresh.tools = previous.tools;
+    if (Array.isArray(previous.updates)) fresh.updates = previous.updates;
+    // Events that arrived after the answer were applied to the old state object
+    // before this rotation. Keep a terminal/cancelled transition; only a plain
+    // progress event leaves it at 「等待操作」 and means work has resumed.
+    fresh.status = previous.status === STATUS.Waiting ? STATUS.Running : previous.status;
+    fresh.error = previous.error ?? '';
+    fresh.dirty = true;
+    turn.card = fresh;
+    turn.cardMessageId = '';
+    turn.retryAttempt = 0;
+    return true;
+  }
+
+  /**
+   * Freeze this turn's current progress card just before the bridge posts a
+   * question/approval card below it. Updating the older card afterwards would make
+   * Feishu pull the reader back to the top of the topic on every progress tick.
+   * The replacement status card is created at the tail when the agent resumes.
+   */
+  async function pauseProgressCards(sessionId) {
+    if (policy.progressStyle === 'legacy' || sessionId === '') return 0;
+    let paused = 0;
+    for (const entry of conversations.values()) {
+      for (const turn of entry.turns ?? []) {
+        if (turn.sessionId !== sessionId || turn.state !== 'running' || turn.cardSealed !== '') continue;
+        paused += 1;
+        if (turn.timer !== null) {
+          clearTimeout(turn.timer);
+          turn.timer = null;
+        }
+        if (turn.cardMessageId === '') {
+          // No progress message exists yet. The first post-resume flush will create
+          // it below the interaction card.
+          turn.cardSealed = 'sealed';
+          continue;
+        }
+        turn.cardSealed = 'sealing';
+        if (typeof deps.progress.wait === 'function') deps.progress.wait(turn.card);
+        else { turn.card.status = STATUS.Waiting; turn.card.dirty = true; }
+        await flushTurn(entry, turn, { force: true, manual: true });
+        if (turn.cardSealed === 'sealing') turn.cardSealed = 'sealed';
+        // A failed final PATCH leaves a dirty flag; retrying it automatically after
+        // the question arrives would move the reader back up to this old card.
+        if (turn.timer !== null) {
+          clearTimeout(turn.timer);
+          turn.timer = null;
+        }
+      }
+    }
+    return paused;
+  }
+
+  /**
+   * The current Feishu topic for a live turn. This is more precise than the
+   * session-level routing fallback: a chat-bound session can appear in several
+   * topics, while an approval/question belongs to the topic of the turn which
+   * raised it. Returning its original root keeps that card in front of the user
+   * instead of silently posting it into an older topic of the same session.
+   */
+  function activeTurnDelivery(sessionId) {
+    let chosen = null;
+    for (const entry of conversations.values()) {
+      for (const turn of liveTurns(entry)) {
+        if (turn.sessionId !== sessionId || turn.state !== 'running') continue;
+        const inbound = turn.inbound;
+        if (inbound === null || inbound === undefined) continue;
+        const chatId = String(inbound.chatId ?? '');
+        const rootId = String(inbound.threadId ?? '') === ''
+          ? String(inbound.messageId ?? '')
+          : String(inbound.rootId ?? '');
+        if (chatId === '' || rootId === '') continue;
+        if (chosen === null || (turn.seq ?? 0) > (chosen.seq ?? 0)) {
+          chosen = {
+            seq: turn.seq ?? 0,
+            chatId,
+            rootId,
+            workspaceId: deps.routing.workspaceOfSession?.(sessionId)?.id ?? '',
+            cwd: String(entry.workspacePath ?? ''),
+          };
+        }
+      }
+    }
+    if (chosen === null) return null;
+    const { seq: _seq, ...target } = chosen;
+    return target;
+  }
+
+  /**
    * Push one turn's card now, creating it the first time and patching afterwards.
    *
    * One turn never has two outbound writes in flight. `dirty` is restored when a
@@ -727,6 +994,7 @@ export function createRuntime(deps) {
       return turn.flushing;
     }
 
+    if (turn.cardSealed === 'sealed') rotateSealedCard(turn);
     const dirty = deps.progress.takeDirty(turn.card);
     if (!dirty && options.force !== true) return true;
     const card = deps.progress.render(turn.card);
@@ -838,9 +1106,10 @@ export function createRuntime(deps) {
     // with `reply_in_thread`. v2 used to pass the thread id to `sendText` as if it were a
     // chat id, which failed for every message that arrived inside a topic.
     if (policy.replyToTrigger && inbound.messageId !== '') {
-      return deps.rest.replyText(inbound.messageId, text, {
-        inThread: policy.replyInThread && inbound.chatType !== 'p2p',
-      });
+      const inThread = policy.replyInThread && inbound.chatType !== 'p2p';
+      const sent = await deps.rest.replyText(inbound.messageId, text, { inThread });
+      if (inThread) rememberOpenedTopic(inbound, sent);
+      return sent;
     }
     return deps.rest.sendText(inbound.chatId, text);
   }
@@ -856,7 +1125,9 @@ export function createRuntime(deps) {
     const inThread = policy.replyInThread && inbound.chatType !== 'p2p';
     if (inbound.messageId !== '' && typeof deps.rest.replyCard === 'function') {
       try {
-        return await deps.rest.replyCard(inbound.messageId, card, { inThread });
+        const sent = await deps.rest.replyCard(inbound.messageId, card, { inThread });
+        if (inThread) rememberOpenedTopic(inbound, sent);
+        return sent;
       } catch (error) {
         logger.warn?.(`cc-connect: card reply failed, posting to the chat: ${error?.message ?? error}`);
       }
@@ -927,7 +1198,11 @@ export function createRuntime(deps) {
         deps.routing.registerWorkspace(workspaceId, directory);
         deps.routing.bind(inbound.chatId, topicId, workspaceId);
         deps.routing.addSession(workspaceId, directory, result.id);
-        deps.routing.bindSession(inbound.chatId, topicId, result.id);
+        if (typeof deps.routing.selectSession === 'function') {
+          deps.routing.selectSession(inbound.chatId, topicId, result.id);
+        } else {
+          deps.routing.bindSession(inbound.chatId, topicId, result.id);
+        }
         const entry = conversationFor(inbound.chatId, topicId);
         // Close out everything belonging to the session we are leaving behind.
         if (entry.sessionId !== '' && entry.sessionId !== result.id) await retireConversation(entry, 'switch');
@@ -1642,7 +1917,13 @@ export function createRuntime(deps) {
    * them is the 2026-12-24 report. DMs and non-isolated chats keep the old behaviour.
    */
   function resolveInboundRoute(inbound) {
-    const topicId = conversationTopicFor(inbound) || null;
+    // A top-level group prompt is about to be answered in a new thread. Treat its
+    // message id as the provisional topic root for the prompt route, so it gets its
+    // own session. Commands keep using conversationTopicFor() (chat-level) because
+    // `/bind`, `/switch` and `/new` act on the group conversation before a topic exists.
+    const startsTopic = inbound.chatType !== 'p2p' && policy.threadIsolation
+      && policy.replyInThread && inbound.threadId === '' && inbound.messageId !== '';
+    const topicId = conversationTopicFor(inbound) || (startsTopic ? inbound.messageId : null);
     if (topicId === null) {
       const binding = deps.routing.resolve(inbound.chatId, null);
       return { topicId: null, kind: 'chat', binding, sessionId: binding?.sessionId ?? '' };
@@ -1688,7 +1969,11 @@ export function createRuntime(deps) {
     // The group binding supplies the workspace only. We do NOT take its session:
     // this topic has no owner yet and needs its own conversation.
     const fallback = deps.routing.resolve(inbound.chatId, null);
-    return { topicId, kind: 'topic-new', binding: fallback, sessionId: '' };
+    // Exception: a user's explicit `/switch` picked a session at group level.
+    // Automatic top-level bindings never set this marker, so ordinary new topics
+    // cannot inherit an old session.
+    const explicit = startsTopic && fallback?.explicit === true ? fallback.sessionId ?? '' : '';
+    return { topicId, kind: 'topic-new', binding: fallback, sessionId: explicit };
   }
 
   /**
@@ -2228,6 +2513,20 @@ export function createRuntime(deps) {
     handleExternalSessionEvent,
 
     /**
+     * The bridge is about to post an interaction below this session's current
+     * message. Freeze the old progress card first so its later updates cannot pull
+     * the topic viewport back above the question.
+     */
+    noteInteractionPosting(sessionId) {
+      return pauseProgressCards(String(sessionId ?? ''));
+    },
+
+    /** The topic of the live Feishu turn driving this session, if any. */
+    deliveryForActiveTurn(sessionId) {
+      return activeTurnDelivery(String(sessionId ?? ''));
+    },
+
+    /**
      * Handle one inbound event payload.
      *
      * Never throws: a failure is reported back into the chat, because a silent drop
@@ -2313,6 +2612,17 @@ export function createRuntime(deps) {
       // Before the gates: 「where did the user last talk」 must not depend on whether this
       // particular message was actionable.
       rememberChat(inbound);
+      if (inbound.chatType !== 'p2p' && inbound.threadId !== '' && inbound.rootId !== '') {
+        // The first prompt was stored under its provisional root id until Feishu
+        // returned a real thread. Commands sent in that thread must see the same entry.
+        const rootKey = keyFor(inbound.chatId, inbound.rootId);
+        const threadKey = keyFor(inbound.chatId, inbound.threadId);
+        const fromRoot = conversations.get(rootKey);
+        if (fromRoot !== undefined && !conversations.has(threadKey)) {
+          conversations.delete(rootKey);
+          conversations.set(threadKey, fromRoot);
+        }
+      }
 
       // --- gates, in the order v1 applied them -----------------------------
 
@@ -2386,6 +2696,18 @@ export function createRuntime(deps) {
         // session by accident.
         const route = resolveInboundRoute(inbound);
         const topicId = route.topicId;
+        if (route.kind === 'owner' && topicId !== null && inbound.rootId !== ''
+          && inbound.rootId !== topicId) {
+          // The first turn was keyed by its provisional root message id until Feishu
+          // returned the real thread. Move that in-memory conversation to the thread
+          // key now, so `/cancel`, `/new` and late events all operate on one entry.
+          const rootEntry = conversations.get(keyFor(inbound.chatId, inbound.rootId));
+          const threadKey = keyFor(inbound.chatId, topicId);
+          if (rootEntry !== undefined && !conversations.has(threadKey)) {
+            conversations.delete(keyFor(inbound.chatId, inbound.rootId));
+            conversations.set(threadKey, rootEntry);
+          }
+        }
         let binding = route.binding;
         if (route.kind === 'topic-new' && binding !== null) {
           // The fallback supplied only the workspace. Give the new topic its own row
@@ -2408,6 +2730,15 @@ export function createRuntime(deps) {
 
         // Queue depth: refuse rather than pile up turns the model cannot get to.
         const entry = conversationFor(inbound.chatId, topicId);
+        if (route.kind === 'topic-new' && topicId !== null && !entry.pendingTitle) {
+          // `/new <title>` typed in the group timeline parks its title on the group
+          // conversation; the next top-level prompt now creates its own topic.
+          const parent = conversations.get(keyFor(inbound.chatId, null));
+          if (parent !== undefined && parent !== entry && parent.pendingTitle !== '') {
+            entry.pendingTitle = parent.pendingTitle;
+            parent.pendingTitle = '';
+          }
+        }
         const inFlight = activeTurnCount(entry);
         if (policy.queueMaxDepth > 0 && inFlight >= policy.queueMaxDepth) {
           await reply(inbound, `当前还有 ${inFlight} 个任务在跑，超出队列上限（${policy.queueMaxDepth}），请稍后再发。`);
@@ -2418,9 +2749,11 @@ export function createRuntime(deps) {
         let sessionId;
         let turn = null;
         try {
+          // Resolve the attachment before ensureSession: a missing/unsupported image
+          // must not leave behind an empty DSH session merely because its fetch failed.
+          const prompt = await buildPrompt(inbound);
           sessionId = await ensureSession(inbound, entry, binding, route.sessionId);
           entry.lastActivity = now();
-          const prompt = await buildPrompt(inbound);
           // Quiet hours suppress the push, never the work: the turn still runs.
           const quiet = await deps.quiet.shouldSuppressPush(new Date(now()));
           turn = newTurn(entry, inbound, sessionId);
@@ -2589,11 +2922,27 @@ export function createRuntime(deps) {
      */
     async archiveFromCard(payload, click) {
       const chatId = payload?.open_chat_id ?? payload?.context?.open_chat_id ?? '';
+      const cardId = actionCardId(payload);
+      if (cardId !== '') {
+        if (claimedActionCards.has(cardId)) {
+          return { handled: true, kind: 'archive-duplicate' };
+        }
+        claimedActionCards.add(cardId);
+        if (claimedActionCards.size > CLAIMED_ACTION_LIMIT) {
+          const oldest = claimedActionCards.values().next().value;
+          if (oldest !== undefined) claimedActionCards.delete(oldest);
+        }
+      }
+      // Claim and retire before any await: a second delivery of this click cannot
+      // enter the archive path, and the dangerous confirmation button disappears even
+      // when the host takes a while to answer.
+      await patchActionCard(payload, '⏳ 正在归档', ['正在处理；这张卡上的按钮已失效。']);
       const entry = conversations.get(keyFor(chatId, payload?.open_thread_id ?? null));
       let listed = [];
       try {
         listed = await deps.sessions.listSessions();
       } catch (error) {
+        await patchActionCard(payload, '⚠️ 无法归档', ['读取会话列表失败，未执行归档。']);
         await this.replyToCard(payload, `读取会话列表失败：${String(error?.message ?? error)}`);
         return { handled: true, kind: 'archive-error' };
       }
@@ -2601,6 +2950,7 @@ export function createRuntime(deps) {
       const candidates = listed.filter((session) => session.id !== currentId);
       const chosen = candidates[click.index - 1];
       if (chosen === undefined) {
+        await patchActionCard(payload, '⚠️ 归档已失效', ['会话列表已经变化，未执行归档。']);
         await this.replyToCard(payload, `会话列表已经变了，序号 ${click.index} 现在不存在。发 /delete 重新选。`);
         return { handled: true, kind: 'archive-stale' };
       }
@@ -2614,16 +2964,19 @@ export function createRuntime(deps) {
         if (/session-active|正在运行|active/i.test(message)) {
           // The host refuses to archive a running session; offer the one-click follow-up
           // instead of making the user type two commands in the right order.
+          await patchActionCard(payload, '⚠️ 会话仍在运行', ['原确认卡已失效；请用新的确认卡继续。']);
           await this.replyToCard(payload, '该会话正在运行，先把这一回合取消再归档。');
           try {
             await this.replyCardToConversation(chatId, archiveConfirmCard(chosen, archiveCallback(click.index, { stopActivity: true })));
           } catch { /* the hint above is enough */ }
           return { handled: true, kind: 'archive-active' };
         }
+        await patchActionCard(payload, '⚠️ 归档失败', [`未归档：${message}`]);
         await this.replyToCard(payload, `归档失败：${message}`);
         return { handled: true, kind: 'archive-error', error: message };
       }
       const name = (chosen.title ?? '').trim() || chosen.id.slice(0, 8);
+      await patchActionCard(payload, '✅ 已归档', [`「${name}」已从会话列表移出，可在 DSH 桌面恢复。`]);
       await this.replyToCard(payload, `已归档「${name}」。在 DSH 桌面里可以恢复。`);
       return { handled: true, kind: 'archived', sessionId: chosen.id };
     },

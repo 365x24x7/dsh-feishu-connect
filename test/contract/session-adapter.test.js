@@ -285,6 +285,34 @@ test('sendInput refuses an empty prompt', async () => {
   await adapter.sendInput('session-1', 'hello');
 });
 
+test('sendInput sends every image in order before the text', async () => {
+  const { adapter, calls } = harness({ 'session/prompt': () => ({}) });
+  await adapter.sendInput('session-1', {
+    text: '这两张图',
+    images: [
+      { base64: 'UE5H', mediaType: 'image/png', name: 'one.png' },
+      { base64: 'SlBFRw==', mediaType: 'image/jpeg', name: 'two.jpg' },
+    ],
+  });
+
+  assert.deepEqual(calls[0].params.content, [
+    { type: 'image', mediaType: 'image/png', data: 'UE5H', name: 'one.png' },
+    { type: 'image', mediaType: 'image/jpeg', data: 'SlBFRw==', name: 'two.jpg' },
+    { type: 'text', text: '这两张图' },
+  ]);
+});
+
+test('sendInput still accepts the old singular image shape', async () => {
+  const { adapter, calls } = harness({ 'session/prompt': () => ({}) });
+  await adapter.sendInput('session-1', {
+    text: '',
+    image: { base64: 'UE5H', mediaType: 'image/png' },
+  });
+  assert.deepEqual(calls[0].params.content, [
+    { type: 'image', mediaType: 'image/png', data: 'UE5H' },
+  ]);
+});
+
 test('the adapter exposes no permission-mode call, because the Host has none', async () => {
   // The Host's RPC surface (144 methods, read from app.asar) contains no `session/mode`
   // and no `session/plan`. A method here would be a call that always fails; the
