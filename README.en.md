@@ -1,4 +1,4 @@
-# dsh-feishu-connect — Use DeepSeek Harness from Feishu or Lark (v1.0.0)
+# dsh-feishu-connect — Use DeepSeek Harness from Feishu or Lark (v1.0.1)
 
 [简体中文](README.md) · **English**
 

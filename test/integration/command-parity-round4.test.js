@@ -330,7 +330,7 @@ test('/version is a card, like v1 (it was the one plain sentence left)', async (
   await runtime.handleInbound(message('/version'));
   const card = rest.sent.at(-1).card;
   assert.equal(card.header.title.content, '版本');
-  assert.match(cardText(card), /1\.0\.0/);
+  assert.match(cardText(card), /1\.0\.1/);
   assert.match(cardText(card), /运行时长/);
 });
 

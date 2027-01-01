@@ -48,3 +48,10 @@
 ### 生效说明
 
 本轮实机验证时，运行中的 DSH Desktop 仍加载修复前已导入的 ESM 模块；源码修改后需要完全重启 DSH 才会生效。上述修复后的新契约已由标准自动化套件及对已安装 DSH 0.3.0-rc.5 源码/服务契约的只读核对验证，尚未在重启后的同一飞书应用上复测。
+
+## 2027-01-01 — 1.0.1 发布验证
+
+- 将 `package.json`、宿主版本常量、`/version` 与 `/status` 卡片、README 标题及对应契约测试统一为 **1.0.1**。
+- 标准模式执行 `npm test`：**885 项测试，885 通过，0 失败**。
+- `node scripts/verify-release.mjs v1.0.1`：通过，标签与 `package.json`、`CHANGELOG.md` 一致。
+- `node scripts/verify-package.mjs`：通过；`CHANGELOG.md` 已记录自 1.0.0 以来的交互、卡片、会话路由和宿主契约修复。

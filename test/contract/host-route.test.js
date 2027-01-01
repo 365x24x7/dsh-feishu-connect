@@ -144,7 +144,7 @@ test('a second apply in the same process reuses the route instead of throwing', 
   const res = fakeResponse();
   await routes[0].handler({ method: 'GET', url: '/cc-connect-api/status', headers: {} }, res);
   assert.equal(res.result.status, 200);
-  assert.equal(res.result.json.data.version, '1.0.0');
+  assert.equal(res.result.json.data.version, '1.0.1');
 });
 
 test('before any runtime exists the route answers 503, not a crash', async (t) => {
@@ -204,7 +204,7 @@ test('status reports an unconfigured runtime without leaking anything', async (t
 
   const { status, json } = res.result;
   assert.equal(status, 200);
-  assert.equal(json.data.version, '1.0.0');
+  assert.equal(json.data.version, '1.0.1');
   assert.equal(json.data.name, name);
   assert.equal(json.data.configured, false);
   assert.equal(json.data.connected, false);

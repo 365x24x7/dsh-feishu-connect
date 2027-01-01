@@ -1,4 +1,4 @@
-# dsh-feishu-connect — 在飞书里使用 DeepSeek Harness（v1.0.0）
+# dsh-feishu-connect — 在飞书里使用 DeepSeek Harness（v1.0.1）
 
 **简体中文** · [English](README.en.md)
 

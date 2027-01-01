@@ -1,6 +1,6 @@
 {
     "name":  "@cc-connect/dsh-feishu",
-    "version":  "1.0.0",
+    "version":  "1.0.1",
     "description":  "Feishu/Lark remote control for DeepSeek Harness: chat sessions, workspace routing, approval cards and a live progress card, configured entirely inside DSH.",
     "type":  "module",
     "main":  "./src/host/index.js",
